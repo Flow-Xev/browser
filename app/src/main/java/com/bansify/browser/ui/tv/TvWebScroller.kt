@@ -176,6 +176,18 @@ internal object TvWebScroller {
     private var lastJsVx = 0f
     private var lastJsVy = 0f
     private var jsStreamActive = false
+    /** First tv_scroll sequence number of the current edge hold (acks before it are stale). */
+    private var holdFirstSeq = Int.MAX_VALUE
+    private var holdStartedAtMs = 0L
+
+    /** True when the page script recently confirmed that the current hold really scrolls. */
+    fun jsScrollConfirmedRecently(): Boolean {
+        val now = SystemClock.uptimeMillis()
+        return jsStreamActive &&
+            EngineCookieSyncBridge.lastTvScrollAckSeq >= holdFirstSeq &&
+            EngineCookieSyncBridge.lastTvScrollAckScrolled &&
+            now - EngineCookieSyncBridge.lastTvScrollAckMs < 450L
+    }
 
     private fun managedFor(view: GeckoView): GeckoSessionRegistry.ManagedGeckoSession? {
         val session = view.session ?: return null
@@ -204,9 +216,13 @@ internal object TvWebScroller {
         val width = view.width.coerceAtLeast(1).toFloat()
         val height = view.height.coerceAtLeast(1).toFloat()
         var jsSent = false
+        if (holdStartedAtMs != holdStartMs) {
+            holdStartedAtMs = holdStartMs
+            holdFirstSeq = Int.MAX_VALUE
+        }
         if (managed != null && EngineCookieSyncBridge.isPortConnected) {
             val directionChanged = sign(vxPx) != sign(lastJsVx) || sign(vyPx) != sign(lastJsVy)
-            if (!jsStreamActive || directionChanged || now - lastJsSendMs >= 90L) {
+            if (!jsStreamActive || directionChanged || now - lastJsSendMs >= 70L) {
                 val bounds = boundsInWindow(view)
                 jsSent = EngineCookieSyncBridge.tvScroll(
                     tabId = managed.tabId,
@@ -216,9 +232,12 @@ internal object TvWebScroller {
                     fy = ((winY - bounds.top) / height).coerceIn(0f, 1f),
                     vxFrac = vxPx / width,
                     vyFrac = vyPx / height,
-                    ttlMs = 300
+                    ttlMs = 240
                 )
                 if (jsSent) {
+                    if (holdFirstSeq == Int.MAX_VALUE || directionChanged) {
+                        holdFirstSeq = EngineCookieSyncBridge.lastTvScrollSentSeq
+                    }
                     lastJsSendMs = now
                     lastJsVx = vxPx
                     lastJsVy = vyPx
@@ -229,9 +248,12 @@ internal object TvWebScroller {
             }
         }
         val ackMs = EngineCookieSyncBridge.lastTvScrollAckMs
-        val jsConfirmed = jsSent && ackMs >= holdStartMs && now - ackMs < 700L &&
+        val ackForThisHold = EngineCookieSyncBridge.lastTvScrollAckSeq >= holdFirstSeq
+        val jsConfirmed = jsSent && ackForThisHold && now - ackMs < 700L &&
             EngineCookieSyncBridge.lastTvScrollAckScrolled
-        val waitingForFirstAck = jsSent && ackMs < holdStartMs && now - holdStartMs < 280L
+        // Give the page script a short head start before falling back to APZ, so the two never
+        // scroll the same thing at once (doubled speed) on a slow box.
+        val waitingForFirstAck = jsSent && !ackForThisHold && now - holdStartMs < 380L
         if (!jsConfirmed && !waitingForFirstAck) {
             scroll(view, winX, winY, vxPx * dtSec, vyPx * dtSec)
         }
@@ -239,6 +261,8 @@ internal object TvWebScroller {
 
     /** Ends a continuous edge scroll started by [edgeScrollFrame]. */
     fun stopEdgeScroll(view: GeckoView?) {
+        holdFirstSeq = Int.MAX_VALUE
+        holdStartedAtMs = 0L
         if (!jsStreamActive) return
         jsStreamActive = false
         lastJsVx = 0f
@@ -279,11 +303,13 @@ internal object TvWebScroller {
             scroll(view, winX, winY, dxPx, dyPx)
             return
         }
+        val sentSeq = EngineCookieSyncBridge.lastTvScrollSentSeq
         view.postDelayed({
-            val ackMs = EngineCookieSyncBridge.lastTvScrollAckMs
-            if (ackMs < sentAt || !EngineCookieSyncBridge.lastTvScrollAckScrolled) {
+            val ackSeq = EngineCookieSyncBridge.lastTvScrollAckSeq
+            val answered = ackSeq >= sentSeq && EngineCookieSyncBridge.lastTvScrollAckMs >= sentAt
+            if (!answered || !EngineCookieSyncBridge.lastTvScrollAckScrolled) {
                 scroll(view, winX, winY, dxPx, dyPx)
             }
-        }, 260L)
+        }, 380L)
     }
 }

@@ -87,6 +87,15 @@ class TvPointerController(
 
     private val tmpRect = android.graphics.RectF()
 
+    /** Touch-drag scroller for native Compose screens (Home, Settings, overlays). */
+    internal val nativeScroller = TvNativeTouchScroller()
+
+    /** True while the pointer hovers something clickable (drives the hover ring). */
+    var isHoveringClickable by mutableStateOf(false)
+
+    /** Uptime of the last D-pad direction key event (watchdog for lost ACTION_UPs). */
+    internal var lastDirKeyMs = 0L
+
     fun updateViewport(width: Float, height: Float, offsetX: Float, offsetY: Float) {
         if (width <= 0f || height <= 0f) return
         viewportWidth = width
@@ -134,6 +143,7 @@ class TvPointerController(
         }
         pendingGesture = null
         edgeHoldStartMs = 0L
+        nativeScroller.stop()
     }
 
     fun wakeCursor() {
@@ -230,27 +240,39 @@ class TvPointerController(
         val y = windowOffsetY + cursorY
         val web = webTarget(activity)
         if (web != null) {
+            TvChrome.onScrollIntent(dyPx)
             TvWebScroller.stepScroll(web, x, y, dxPx, dyPx)
             return
         }
-        val now = SystemClock.uptimeMillis()
-        val props = arrayOf(MotionEvent.PointerProperties().apply {
-            id = 0
-            toolType = MotionEvent.TOOL_TYPE_MOUSE
-        })
-        val coords = arrayOf(MotionEvent.PointerCoords().apply {
-            this.x = x
-            this.y = y
-            setAxisValue(MotionEvent.AXIS_VSCROLL, -dyPx / 48f)
-            setAxisValue(MotionEvent.AXIS_HSCROLL, -dxPx / 48f)
-        })
-        val scrollEvent = MotionEvent.obtain(
-            now, now, MotionEvent.ACTION_SCROLL,
-            1, props, coords, 0, 0, 1f, 1f, 0, 0,
-            InputDevice.SOURCE_MOUSE, 0
-        )
-        decorView.dispatchGenericMotionEvent(scrollEvent)
-        scrollEvent.recycle()
+        // Native Compose screens ignore synthetic wheel events on TV: use a short touch drag.
+        nativeScroller.step(decorView, x, y, dxPx, dyPx)
+    }
+
+    /** Whether the pointer sits on the top edge of the visible web page. */
+    internal fun isAtWebTopEdge(activity: Activity?, edgePx: Float): Boolean {
+        val web = webTarget(activity) ?: return false
+        val area = webBoundsInHost(web)
+        val top = area.top.coerceAtLeast(0f)
+        return cursorY <= top + edgePx && cursorX in area.left..area.right
+    }
+
+    /** Hands D-pad focus to the top bar (pointer hidden until DOWN brings it back). */
+    internal fun enterToolbarFocus(): Boolean {
+        if (!TvChrome.autoHideAllowed) return false
+        clearHeldDirections()
+        if (!TvChrome.enterToolbarFocus()) return false
+        isCursorVisible = false
+        BansifyFeedback.selection()
+        return true
+    }
+
+    /** Leaves the top bar and puts the pointer back on the page just below it. */
+    internal fun exitToolbarFocus(activity: Activity?, belowPx: Float) {
+        TvChrome.exitToolbarFocus()
+        val web = webTarget(activity)
+        val top = web?.let { webBoundsInHost(it).top.coerceAtLeast(0f) } ?: 0f
+        if (viewportHeight > 0f) cursorY = (top + belowPx).coerceIn(0f, viewportHeight)
+        wakeCursor()
     }
 
     internal fun onCenterKeyDown(activity: Activity?) {
@@ -313,24 +335,112 @@ internal fun rememberTvPointerController(
         val basePxPerSec = with(density) { 420.dp.toPx() }
         val edgeZonePx = with(density) { 48.dp.toPx() }
         val scrollPxPerSec = with(density) { 560.dp.toPx() } * settings.tvEdgeScrollSpeed
+        val snapRadiusPx = with(density) { 26.dp.toPx() }
         var lastFrameNs = 0L
         var lastWebTarget: java.lang.ref.WeakReference<org.mozilla.geckoview.GeckoView>? = null
+        var lastTop = Float.NaN
+        var lastHoverCheckMs = 0L
+        var pendingSnapSeq = -1
+        var pendingSnapAtMs = 0L
+        var wasMoving = false
 
         fun endEdgeScroll() {
             if (controller.edgeHoldStartMs != 0L || controller.edgeScrollDir != TvEdgeScrollDirection.NONE) {
                 TvWebScroller.stopEdgeScroll(lastWebTarget?.get())
             }
+            controller.nativeScroller.end()
             controller.edgeHoldStartMs = 0L
             controller.edgeScrollDir = TvEdgeScrollDirection.NONE
         }
 
+        // Hover ring + snap-to-nearby-target. Web pages answer through tv_scroll.js (async);
+        // native screens are read from the Compose semantics tree.
+        fun hoverCheck(snap: Boolean) {
+            val decor = activity?.window?.decorView ?: return
+            val winX = controller.windowOffsetX + controller.cursorX
+            val winY = controller.windowOffsetY + controller.cursorY
+            val web = controller.webTarget(activity)
+            if (web != null) {
+                val b = controller.webBoundsInHost(web)
+                if (controller.cursorY < b.top || controller.cursorY > b.bottom) {
+                    controller.isHoveringClickable = false
+                    return
+                }
+                val managed = runCatching {
+                    com.bansify.browser.browser.gecko.GeckoSessionRegistry.getAllManaged()
+                        .firstOrNull { it.session === web.session }
+                }.getOrNull() ?: return
+                val w = b.width().coerceAtLeast(1f)
+                val h = b.height().coerceAtLeast(1f)
+                val seq = com.bansify.browser.browser.gecko.EngineCookieSyncBridge.tvHover(
+                    tabId = managed.tabId,
+                    targetUrl = managed.url.value,
+                    isIncognito = managed.isIncognito,
+                    fx = ((controller.cursorX - b.left) / w).coerceIn(0f, 1f),
+                    fy = ((controller.cursorY - b.top) / h).coerceIn(0f, 1f),
+                    snap = snap,
+                    radiusFrac = snapRadiusPx / w
+                )
+                if (snap && seq > 0) {
+                    pendingSnapSeq = seq
+                    pendingSnapAtMs = SystemClock.uptimeMillis()
+                }
+            } else {
+                if (snap) {
+                    val target = TvComposeSemantics.nearestClickableCenter(decor, winX, winY, snapRadiusPx)
+                    if (target != null) {
+                        controller.cursorX = (target.x - controller.windowOffsetX).coerceIn(0f, controller.viewportWidth)
+                        controller.cursorY = (target.y - controller.windowOffsetY).coerceIn(0f, controller.viewportHeight)
+                        controller.isHoveringClickable = true
+                        return
+                    }
+                }
+                controller.isHoveringClickable = TvComposeSemantics.isOverClickable(decor, winX, winY)
+            }
+        }
+
+        fun applyWebHoverResult() {
+            val res = com.bansify.browser.browser.gecko.EngineCookieSyncBridge.lastTvHover ?: return
+            if (SystemClock.uptimeMillis() - res.atMs > 1500L) return
+            if (pendingSnapSeq > 0 && res.seq == pendingSnapSeq) {
+                pendingSnapSeq = -1
+                if (res.found && !controller.hasActiveDirection()) {
+                    val web = controller.webTarget(activity) ?: return
+                    val b = controller.webBoundsInHost(web)
+                    controller.cursorX = (b.left + res.cx * b.width()).coerceIn(0f, controller.viewportWidth)
+                    controller.cursorY = (b.top + res.cy * b.height()).coerceIn(0f, controller.viewportHeight)
+                    controller.isHoveringClickable = true
+                    return
+                }
+            }
+            controller.isHoveringClickable = res.over
+        }
+
         try {
             while (isActive) {
+                // Watchdog: a direction whose key-up got lost (focus change, IME) must not keep
+                // the pointer flying. Held keys auto-repeat every ~50ms, so 1s of silence = released.
+                if (controller.hasActiveDirection() &&
+                    SystemClock.uptimeMillis() - controller.lastDirKeyMs > 1000L
+                ) {
+                    controller.clearHeldDirections()
+                }
                 if (!controller.hasActiveDirection()) {
                     endEdgeScroll()
                     lastFrameNs = 0L
-                    val hideSec = settings.tvPointerAutoHideSec
+                    lastTop = Float.NaN
                     val nowMs = SystemClock.uptimeMillis()
+                    if (wasMoving) {
+                        wasMoving = false
+                        // Pointer just stopped: snap onto a nearby link/button.
+                        if (!TvChrome.toolbarFocusMode && controller.isCursorVisible) hoverCheck(snap = true)
+                        lastHoverCheckMs = nowMs
+                    } else if (pendingSnapSeq > 0 || nowMs - lastHoverCheckMs < 2000L) {
+                        applyWebHoverResult()
+                        if (pendingSnapSeq > 0 && nowMs - pendingSnapAtMs > 800L) pendingSnapSeq = -1
+                    }
+                    // ~3s idle fade (8s was the old default; an explicit other choice is respected).
+                    val hideSec = settings.tvPointerAutoHideSec.let { if (it == 8) 3 else it }
                     if (hideSec > 0 && controller.isCursorVisible && (nowMs - controller.lastActivityMs) > hideSec * 1000L) {
                         controller.isCursorVisible = false
                     }
@@ -347,10 +457,13 @@ internal fun rememberTvPointerController(
                     if (dirX == 0f && dirY == 0f) return@withFrameNanos
 
                     controller.wakeCursor()
+                    wasMoving = true
                     val heldMs = (nowMs - controller.holdStartMs).coerceAtLeast(0L)
+                    // Precise first steps, then a smooth ramp: 0.55x for ~180ms, up to ~2.4x.
                     val accel = if (settings.tvPointerAcceleration) {
-                        val t = (heldMs / 650f).coerceIn(0f, 1f)
-                        0.72f + (t * t * 1.65f)
+                        val t = ((heldMs - 180L).coerceAtLeast(0L) / 900f).coerceIn(0f, 1f)
+                        val eased = t * t * (3f - 2f * t)
+                        0.55f + eased * 1.85f
                     } else {
                         1.0f
                     }
@@ -372,16 +485,33 @@ internal fun rememberTvPointerController(
                     val bottom = area?.bottom?.coerceAtMost(h) ?: h
                     val left = area?.left?.coerceAtLeast(0f) ?: 0f
                     val right = area?.right?.coerceAtMost(w) ?: w
+                    val topMoved = !lastTop.isNaN() && kotlin.math.abs(top - lastTop) > 1f
+                    lastTop = top
 
-                    // Holding UP at the top of a scrolled web page keeps the pointer parked on
-                    // the page edge (instead of sliding into the toolbar) while it scrolls. Once
-                    // the document is back at the top the pointer can continue to the toolbar.
-                    val parkAtWebTop = web != null && dirY < 0f &&
-                        controller.cursorY >= top && TvWebScroller.rootScrollY(web) > 0
+                    // The bar sliding in pushes the page down: keep the pointer on the page.
+                    if (web != null && topMoved && controller.cursorY < top && dirY <= 0f) {
+                        controller.cursorY = (top + edgeZonePx * 0.5f).coerceAtMost(h)
+                    }
+
+                    val prevY = controller.cursorY
+                    // Holding UP on the top edge keeps the pointer parked on the page while
+                    // something is still scrolling (the document, or an inner scroller confirmed
+                    // by the page script, with a short grace period for its first answer).
+                    val edgeGrace = controller.edgeHoldStartMs != 0L && nowMs - controller.edgeHoldStartMs < 380L
+                    val parkAtWebTop = web != null && dirY < 0f && controller.cursorY >= top &&
+                        (TvWebScroller.rootScrollY(web) > 0 || TvWebScroller.jsScrollConfirmedRecently() || edgeGrace)
 
                     controller.nudge(dirX * speed * norm * dt, dirY * speed * norm * dt)
                     if (parkAtWebTop && controller.cursorY < top + edgeZonePx * 0.5f) {
                         controller.cursorY = (top + edgeZonePx * 0.5f).coerceAtMost(h)
+                    }
+
+                    // Pointer pushed off the top of the page with nothing left to scroll:
+                    // move D-pad focus into the (visible) top bar.
+                    if (web != null && dirY < 0f && !topMoved && prevY >= top && controller.cursorY < top &&
+                        TvChrome.autoHideAllowed && !TvChrome.toolbarHidden
+                    ) {
+                        if (controller.enterToolbarFocus()) return@withFrameNanos
                     }
 
                     val cx = controller.cursorX
@@ -395,12 +525,19 @@ internal fun rememberTvPointerController(
 
                     if (!(atTop || atBottom || atLeft || atRight)) {
                         endEdgeScroll()
+                        if (nowMs - lastHoverCheckMs > 180L) {
+                            lastHoverCheckMs = nowMs
+                            hoverCheck(snap = false)
+                        } else {
+                            applyWebHoverResult()
+                        }
                         return@withFrameNanos
                     }
+                    controller.isHoveringClickable = false
                     if (controller.edgeHoldStartMs == 0L) controller.edgeHoldStartMs = nowMs
-                    // Edge scroll accelerates the longer it is held: 1x -> 3.2x over ~1.6s.
-                    val edgeHeld = ((nowMs - controller.edgeHoldStartMs) / 1600f).coerceIn(0f, 1f)
-                    val edgeAccel = if (settings.tvPointerAcceleration) 1f + edgeHeld * edgeHeld * 2.2f else 1f
+                    // Edge scroll ramps up gently while held: 1x -> 2.4x over ~2s.
+                    val edgeHeld = ((nowMs - controller.edgeHoldStartMs) / 2000f).coerceIn(0f, 1f)
+                    val edgeAccel = if (settings.tvPointerAcceleration) 1f + edgeHeld * edgeHeld * 1.4f else 1f
                     val v = scrollPxPerSec * edgeAccel
                     val vx = when {
                         atLeft -> -v
@@ -420,17 +557,27 @@ internal fun rememberTvPointerController(
                         else -> TvEdgeScrollDirection.NONE
                     }
                     if (web != null) {
+                        TvChrome.onScrollIntent(vy)
                         // Scroll at the pointer, clamped into the page.
                         val winX = controller.windowOffsetX + cx.coerceIn(left + 4f, (right - 4f).coerceAtLeast(left + 4f))
                         val winY = controller.windowOffsetY + cy.coerceIn(top + 4f, (bottom - 4f).coerceAtLeast(top + 4f))
                         TvWebScroller.edgeScrollFrame(web, winX, winY, vx, vy, dt, controller.edgeHoldStartMs)
                     } else {
-                        controller.dispatchScroll(activity, vx * dt, vy * dt)
+                        val decor = activity?.window?.decorView
+                        if (decor != null) {
+                            controller.nativeScroller.frame(
+                                decor,
+                                controller.windowOffsetX + cx,
+                                controller.windowOffsetY + cy,
+                                vx, vy, dt
+                            )
+                        }
                     }
                 }
             }
         } finally {
             TvWebScroller.stopEdgeScroll(lastWebTarget?.get())
+            controller.nativeScroller.stop()
         }
     }
 
@@ -438,7 +585,10 @@ internal fun rememberTvPointerController(
         val menuOpen = overflowMenuExpanded
         controller.webTargetAllowed = {
             val ov = viewModel.overlay.value
-            !menuOpen && (ov == BrowserOverlay.None || ov is BrowserOverlay.Service)
+            // Service overlays host their own web page; Home (new tab) and every other overlay
+            // (Settings, bookmarks, tabs...) are native screens, even if a GeckoView is behind.
+            !menuOpen && (ov is BrowserOverlay.Service ||
+                (ov == BrowserOverlay.None && !viewModel.activeTab.value.isNewTab))
         }
     }
 
@@ -563,7 +713,26 @@ private fun handleTvRemoteKeyEvent(
         }
     }
 
-    if (!settings.tvPointerEnabled) return false
+    if (!settings.tvPointerEnabled) {
+        if (TvChrome.toolbarFocusMode) TvChrome.exitToolbarFocus()
+        return false
+    }
+
+    // D-pad focus is inside the top bar: LEFT/RIGHT/OK/UP navigate the bar (Compose focus),
+    // DOWN or BACK return to the page and the pointer.
+    if (TvChrome.toolbarFocusMode) {
+        when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_DOWN -> {
+                if (isDown && event.repeatCount == 0) controller.exitToolbarFocus(activity, belowPx = nudgeStepPx * 4f)
+                return true
+            }
+            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE -> {
+                if (isUp) controller.exitToolbarFocus(activity, belowPx = nudgeStepPx * 4f)
+                return true
+            }
+        }
+        return false
+    }
 
     // Auto-yield D-pad to the TV on-screen keyboard whenever IME is open
     val decorView = activity?.window?.decorView
@@ -578,19 +747,28 @@ private fun handleTvRemoteKeyEvent(
     // Virtual Pointer D-Pad directional movement & OK/Enter click injection
     when (keyCode) {
         KeyEvent.KEYCODE_DPAD_UP -> {
-            controller.handleDirectionKey(isDown, isUp, 0f, -nudgeStepPx) { controller.holdUp = it }
+            // A fresh UP press while the pointer already rests on the page's top edge (and the
+            // bar is showing) moves D-pad focus into the top bar. Holding UP keeps scrolling.
+            if (isDown && event.repeatCount == 0 && !controller.hasActiveDirection() &&
+                TvChrome.autoHideAllowed && !TvChrome.toolbarHidden &&
+                controller.isAtWebTopEdge(activity, edgePx = nudgeStepPx * 2.6f) &&
+                controller.enterToolbarFocus()
+            ) {
+                return true
+            }
+            controller.handleDirectionKey(isDown, isUp, event.repeatCount, 0f, -nudgeStepPx) { controller.holdUp = it }
             return true
         }
         KeyEvent.KEYCODE_DPAD_DOWN -> {
-            controller.handleDirectionKey(isDown, isUp, 0f, nudgeStepPx) { controller.holdDown = it }
+            controller.handleDirectionKey(isDown, isUp, event.repeatCount, 0f, nudgeStepPx) { controller.holdDown = it }
             return true
         }
         KeyEvent.KEYCODE_DPAD_LEFT -> {
-            controller.handleDirectionKey(isDown, isUp, -nudgeStepPx, 0f) { controller.holdLeft = it }
+            controller.handleDirectionKey(isDown, isUp, event.repeatCount, -nudgeStepPx, 0f) { controller.holdLeft = it }
             return true
         }
         KeyEvent.KEYCODE_DPAD_RIGHT -> {
-            controller.handleDirectionKey(isDown, isUp, nudgeStepPx, 0f) { controller.holdRight = it }
+            controller.handleDirectionKey(isDown, isUp, event.repeatCount, nudgeStepPx, 0f) { controller.holdRight = it }
             return true
         }
         KeyEvent.KEYCODE_DPAD_CENTER,
@@ -612,18 +790,26 @@ private fun handleTvRemoteKeyEvent(
 private inline fun TvPointerController.handleDirectionKey(
     isDown: Boolean,
     isUp: Boolean,
+    repeatCount: Int,
     dx: Float,
     dy: Float,
     setHeld: (Boolean) -> Unit
 ) {
+    lastDirKeyMs = SystemClock.uptimeMillis()
     if (isDown) {
         if (!hasActiveDirection()) holdStartMs = SystemClock.uptimeMillis()
         setHeld(true)
         wakeCursor()
-        nudge(dx, dy)
+        // Only the first press nudges; key repeats are covered by the smooth per-frame motion
+        // (nudging on every repeat made held movement and edge scrolling stutter).
+        if (repeatCount == 0) nudge(dx, dy)
     } else if (isUp) {
         setHeld(false)
-        if (!hasActiveDirection()) holdStartMs = 0L
+        if (!hasActiveDirection()) {
+            holdStartMs = 0L
+            // Stop edge scrolling the instant the key is released (no coasting).
+            nativeScroller.end()
+        }
     }
 }
 

@@ -689,7 +689,9 @@ object GeckoSessionRegistry {
         session.mediaSessionDelegate = GeckoMediaSessionController.createDelegate(appContext, tabId)
         session.scrollDelegate = object : GeckoSession.ScrollDelegate {
             override fun onScrollChanged(session: GeckoSession, scrollX: Int, scrollY: Int) {
+                val oldY = managed.scrollY
                 managed.scrollY = scrollY
+                runCatching { com.bansify.browser.ui.tv.TvChrome.onRootScroll(tabId, oldY, scrollY) }
             }
         }
 

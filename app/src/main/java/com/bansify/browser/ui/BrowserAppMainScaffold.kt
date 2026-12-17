@@ -11,6 +11,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import com.bansify.browser.ui.tv.tvAutoHideSlot
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
@@ -238,6 +243,30 @@ internal fun BrowserAppMainScaffold(
         else -> com.bansify.browser.ui.components.expressiveCanvasColor()
     }
 
+    // Android TV: auto-hiding top bar while browsing (hide on scroll down, show on scroll up).
+    val isTvChrome = com.bansify.browser.ui.theme.LocalDeviceFormFactor.current ==
+        com.bansify.browser.data.DeviceFormFactor.ANDROID_TV
+    val currentOverlay by viewModel.overlay.collectAsState()
+    val imeVisibleNow = WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0
+    val tvAutoHideAllowed = isTvChrome &&
+        !activeTab.isNewTab &&
+        currentOverlay == BrowserOverlay.None &&
+        !overflowMenuExpanded &&
+        !imeVisibleNow &&
+        !findInPage.isActive &&
+        !hideChromeForWebApp &&
+        !isBottomAddressBar
+    val tvFocusManager = androidx.compose.ui.platform.LocalFocusManager.current
+    androidx.compose.runtime.SideEffect {
+        com.bansify.browser.ui.tv.TvChrome.activeTabId = activeTab.id
+        com.bansify.browser.ui.tv.TvChrome.setAutoHideAllowed(tvAutoHideAllowed)
+        com.bansify.browser.ui.tv.TvChrome.clearFocusHook = { tvFocusManager.clearFocus(force = true) }
+    }
+    androidx.compose.runtime.LaunchedEffect(activeTab.id, activeTab.url) {
+        com.bansify.browser.ui.tv.TvChrome.show()
+    }
+    val tvToolbarHidden = isTvChrome && !activeTab.isNewTab && com.bansify.browser.ui.tv.TvChrome.toolbarHidden
+
     val topSystemBarInsetHeight = WindowInsets.statusBars
         .union(WindowInsets.displayCutout)
         .asPaddingValues()
@@ -265,12 +294,35 @@ internal fun BrowserAppMainScaffold(
             }
         },
         topBar = {
-            Column(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (isTvChrome && !activeTab.isNewTab) {
+                            Modifier.tvAutoHideSlot(tvToolbarHidden)
+                        } else {
+                            Modifier
+                        }
+                    )
+            ) {
                 if (!hideChromeForWebApp && isTabletLayout) {
                     tabletStripComposable()
                 }
                 if (!hideChromeForWebApp && !isBottomAddressBar && !activeTab.isNewTab) {
-                    toolbarComposable(false)
+                    if (isTvChrome) {
+                        // D-pad focus target for "move into the top bar" (pointer mode).
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(com.bansify.browser.ui.tv.TvChrome.toolbarFocusRequester)
+                                .onFocusChanged { com.bansify.browser.ui.tv.TvChrome.onToolbarFocusChanged(it.hasFocus) }
+                                .focusGroup()
+                        ) {
+                            toolbarComposable(false)
+                        }
+                    } else {
+                        toolbarComposable(false)
+                    }
                 } else if (!isTabletLayout && (isBottomAddressBar || hideChromeForWebApp || activeTab.isNewTab)) {
                     // Dedicated status-bar + display-cutout shield so webpages and Home never bleed into phone top header
                     Box(

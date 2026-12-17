@@ -4,6 +4,11 @@ name: TV Fork Release APK
 # signed APK (armeabi-v7a for 32-bit TV boxes, plus arm64-v8a) as a GitHub Release.
 on:
   workflow_dispatch:
+    inputs:
+      build_number:
+        description: "TV build number (default: run number). 3 -> v1.1.0-tv1.3, versionCode 5003"
+        required: false
+        default: ""
   push:
     branches: [ "main" ]
     paths:
@@ -42,8 +47,10 @@ jobs:
       - name: Version
         id: version
         run: |
-          V_CODE=$((5000 + ${{ github.run_number }}))
-          V_NAME="1.1.0-tv1.${{ github.run_number }}"
+          N="${{ github.event.inputs.build_number }}"
+          if ! [[ "$N" =~ ^[0-9]+$ ]]; then N="${{ github.run_number }}"; fi
+          V_CODE=$((5000 + N))
+          V_NAME="1.1.0-tv1.${N}"
           echo "code=${V_CODE}" >> "$GITHUB_OUTPUT"
           echo "name=${V_NAME}" >> "$GITHUB_OUTPUT"
 
@@ -98,8 +105,10 @@ jobs:
           make_latest: true
           body: |
             Android TV fork build.
-            - Pointer edge scrolling now scrolls the page under the pointer, including inner scroll containers (chatgpt.com etc.), with acceleration; Channel/Page keys scroll.
-            - Home shortcut tiles no longer jitter/slide on TV (static grid, stable keys, no favicon flicker).
-            - Voice search: runtime mic permission, explicit speech-service selection, visible errors, fallbacks and a mic level test.
+            - Home, Settings and other native screens now scroll with the TV pointer (edge hold and Channel/Page keys).
+            - Smoother, continuous edge scrolling while D-pad is held; stops instantly on release.
+            - ChatGPT and other app-style pages: more reliable inner-list scrolling (composer/header no longer blocks it).
+            - Top bar auto-hides while scrolling down and returns on any scroll up; UP at the top edge moves D-pad focus into the bar, DOWN returns to the page.
+            - New pointer: rounded arrow with soft shadow and outline, hover ring over links/buttons, snaps onto nearby targets, fades after ~3s idle.
             Install **BansifyBrowser-TV-...-armeabi-v7a.apk** on 32-bit TV boxes.
           files: out/*.apk

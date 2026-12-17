@@ -111,6 +111,13 @@
     }
   }
 
+  function isIdleEditable(el) {
+    if (!el || el === document.activeElement) return false;
+    const tag = el.tagName;
+    if (tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT") return true;
+    return el.isContentEditable === true && !(el.parentElement && el.parentElement.isContentEditable);
+  }
+
   function chainTarget(x, y, axis, delta) {
     let stack = [];
     try {
@@ -133,6 +140,11 @@
       while (el && !seen.has(el)) {
         seen.add(el);
         if (isRoot(el)) break;
+        // A composer / text field that is not being edited must not swallow page scrolling.
+        if (isIdleEditable(el)) {
+          el = parentOf(el);
+          continue;
+        }
         if (isScrollable(el, axis) && canMove(el, axis, delta)) return el;
         el = parentOf(el);
       }
@@ -140,9 +152,13 @@
     return null;
   }
 
-  function largestTarget(axis, delta) {
+  // Largest visible scroller that can move; scrollers under the pointer's column (x for vertical,
+  // y for horizontal) win, so a fixed composer/header over a chat list scrolls the list and not
+  // an unrelated sidebar.
+  function largestTarget(axis, delta, px, py) {
     let best = null;
     let bestArea = 0;
+    let bestAligned = false;
     let all;
     try {
       all = document.body ? document.body.getElementsByTagName("*") : [];
@@ -158,9 +174,18 @@
       if (!hasScrollableOverflow(el, axis)) continue;
       if (!canMove(el, axis, delta)) continue;
       const area = visibleArea(el);
-      if (area > bestArea) {
+      if (area <= 0) continue;
+      let aligned = false;
+      if (typeof px === "number") {
+        try {
+          const r = el.getBoundingClientRect();
+          aligned = axis === "y" ? px >= r.left && px <= r.right : py >= r.top && py <= r.bottom;
+        } catch (_) {}
+      }
+      if ((aligned && !bestAligned) || (aligned === bestAligned && area > bestArea)) {
         bestArea = area;
         best = el;
+        bestAligned = aligned;
       }
     }
     return best;
@@ -170,7 +195,7 @@
     const chained = chainTarget(x, y, axis, delta);
     if (chained) return chained;
     if (rootCanScroll(axis) && canMove(rootScroller(), axis, delta)) return rootScroller();
-    return largestTarget(axis, delta);
+    return largestTarget(axis, delta, x, y);
   }
 
   function applyDelta(el, axis, amount) {
@@ -204,6 +229,28 @@
           deltaMode: 0,
           clientX: x,
           clientY: y,
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          view: window
+        })
+      );
+    } catch (_) {}
+  }
+
+  // Chat apps (chatgpt.com etc.) keep a list pinned to the bottom until they see a *user*
+  // scroll gesture. A programmatic scrollTop change alone can be undone by that logic, so tell
+  // the page once, with a tiny wheel event on the scroller, that the user is scrolling up.
+  function notifyUserScroll(target, amount) {
+    try {
+      const el = isRoot(target) ? (document.body || document.documentElement) : target;
+      el.dispatchEvent(
+        new WheelEvent("wheel", {
+          deltaX: 0,
+          deltaY: amount < 0 ? -1 : 1,
+          deltaMode: 0,
+          clientX: state.x,
+          clientY: state.y,
           bubbles: true,
           cancelable: true,
           composed: true,
@@ -248,6 +295,7 @@
     if (!target || !target.isConnected || !canMove(target, axis, amount)) {
       target = pickTarget(state.x, state.y, axis, amount);
       state[key] = target;
+      if (target && axis === "y" && amount < 0) notifyUserScroll(target, amount);
     }
     let moved = false;
     if (target) moved = applyDelta(target, axis, amount);
@@ -344,12 +392,94 @@
     return { ok: true, scrolled: scrollable };
   }
 
+  // ---- Pointer hover / snap support ----
+  const CLICKABLE_SELECTOR =
+    'a[href],button,input:not([type="hidden"]),select,textarea,summary,label[for],' +
+    '[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="option"],[role="checkbox"],' +
+    '[role="switch"],[onclick],[contenteditable="true"],[tabindex]:not([tabindex="-1"])';
+
+  function clickableAt(x, y) {
+    let el = null;
+    try {
+      el = document.elementFromPoint(x, y);
+    } catch (_) {}
+    for (let i = 0; el && i < 12; i++) {
+      try {
+        if (el.matches && el.matches(CLICKABLE_SELECTOR)) return el;
+        const cs = getComputedStyle(el);
+        if (cs && cs.cursor === "pointer") return el;
+      } catch (_) {}
+      el = parentOf(el);
+    }
+    return null;
+  }
+
+  function handleHover(msg) {
+    const vp = viewportSize();
+    const fx = Math.max(0, Math.min(1, Number(msg.fx) || 0));
+    const fy = Math.max(0, Math.min(1, Number(msg.fy) || 0));
+    const x = fx * vp.w;
+    const y = fy * vp.h;
+    const over = Boolean(clickableAt(x, y));
+    const res = { ok: true, over: over, found: false, cx: 0, cy: 0 };
+    if (over || !msg.snap) return res;
+    const radius = Math.max(8, (Number(msg.radiusFrac) || 0.03) * vp.w);
+    let best = null;
+    let bestD = Infinity;
+    let nodes;
+    try {
+      nodes = document.querySelectorAll(CLICKABLE_SELECTOR);
+    } catch (_) {
+      return res;
+    }
+    const limit = Math.min(nodes.length, 4000);
+    for (let i = 0; i < limit; i++) {
+      let r;
+      try {
+        r = nodes[i].getBoundingClientRect();
+      } catch (_) {
+        continue;
+      }
+      if (r.width < 2 || r.height < 2) continue;
+      if (r.right < x - radius || r.left > x + radius || r.bottom < y - radius || r.top > y + radius) continue;
+      if (r.width * r.height > vp.w * vp.h * 0.25) continue;
+      const dx = Math.max(r.left - x, 0, x - r.right);
+      const dy = Math.max(r.top - y, 0, y - r.bottom);
+      const d = Math.sqrt(dx * dx + dy * dy);
+      if (d > radius || d >= bestD) continue;
+      // Skip elements hidden under something else.
+      const tx = Math.max(r.left + 1, Math.min(r.right - 1, x));
+      const ty = Math.max(r.top + 1, Math.min(r.bottom - 1, y));
+      const top = clickableAt(tx, ty);
+      if (top !== nodes[i] && !(top && nodes[i].contains(top)) && !(top && top.contains(nodes[i]))) continue;
+      bestD = d;
+      best = r;
+    }
+    if (best) {
+      const inset = Math.min(best.width, best.height) * 0.3;
+      const cx = Math.max(best.left + inset, Math.min(best.right - inset, x));
+      const cy = Math.max(best.top + inset, Math.min(best.bottom - inset, y));
+      res.found = true;
+      res.cx = cx / vp.w;
+      res.cy = cy / vp.h;
+    }
+    return res;
+  }
+
   // Exposed for tests / debugging.
-  window.__bansifyTvScroll = { handleScroll: handleScroll, pickTarget: pickTarget };
+  window.__bansifyTvScroll = { handleScroll: handleScroll, pickTarget: pickTarget, handleHover: handleHover };
 
   try {
     browser.runtime.onMessage.addListener((msg) => {
-      if (!msg || typeof msg !== "object" || msg.type !== "tv_scroll") return undefined;
+      if (!msg || typeof msg !== "object") return undefined;
+      if (msg.type === "tv_hover") {
+        try {
+          return Promise.resolve(handleHover(msg));
+        } catch (e) {
+          return Promise.resolve({ ok: false, over: false, found: false });
+        }
+      }
+      if (msg.type !== "tv_scroll") return undefined;
       try {
         return Promise.resolve(handleScroll(msg));
       } catch (e) {

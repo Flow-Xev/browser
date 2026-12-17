@@ -322,8 +322,69 @@ object EngineCookieSyncBridge {
     var lastTvScrollAckScrolled: Boolean = false
         private set
 
+    /** Sequence number of the request the last ack answered. */
+    @Volatile
+    var lastTvScrollAckSeq: Int = 0
+        private set
+
+    /** Sequence number of the last tv_scroll request sent (see [tvScroll]). */
+    @Volatile
+    var lastTvScrollSentSeq: Int = 0
+        private set
+
     @Volatile
     private var tvScrollSeq: Int = 0
+
+    /** Latest pointer hover answer from tv_scroll.js. */
+    class TvHoverResult(
+        val seq: Int,
+        val over: Boolean,
+        val found: Boolean,
+        val cx: Float,
+        val cy: Float,
+        val atMs: Long
+    )
+
+    @Volatile
+    var lastTvHover: TvHoverResult? = null
+        private set
+
+    @Volatile
+    private var tvHoverSeq: Int = 0
+
+    /**
+     * Asks the page whether ([fx], [fy]) is over a clickable element and, when [snap], for the
+     * nearest clickable within [radiusFrac] of the viewport width. Returns the request sequence
+     * number, or -1 when the bridge is not connected. The answer lands in [lastTvHover].
+     */
+    fun tvHover(
+        tabId: String,
+        targetUrl: String,
+        isIncognito: Boolean,
+        fx: Float,
+        fy: Float,
+        snap: Boolean,
+        radiusFrac: Float = 0.03f
+    ): Int {
+        val port = activePort ?: return -1
+        val seq = ++tvHoverSeq
+        return runCatching {
+            port.postMessage(
+                JSONObject().apply {
+                    put("type", "tv_hover")
+                    put("seq", seq)
+                    put("geckoTabId", geckoTabIdByTabId[tabId] ?: -1)
+                    put("targetUrl", targetUrl)
+                    put("incognito", isIncognito)
+                    put("fx", fx.toDouble())
+                    put("fy", fy.toDouble())
+                    put("snap", snap)
+                    put("radiusFrac", radiusFrac.toDouble())
+                }
+            )
+            seq
+        }.getOrDefault(-1)
+    }
 
     /**
      * Streams a TV-pointer scroll request to the page in [tabId]. Continuous mode ([step] = false)
@@ -346,6 +407,7 @@ object EngineCookieSyncBridge {
     ): Boolean {
         val port = activePort ?: return false
         val seq = ++tvScrollSeq
+        lastTvScrollSentSeq = seq
         return runCatching {
             port.postMessage(
                 JSONObject().apply {
@@ -456,8 +518,23 @@ object EngineCookieSyncBridge {
                 }
             }
             "tv_scroll_ack" -> {
-                lastTvScrollAckScrolled = json.optBoolean("ok", false) && json.optBoolean("scrolled", false)
-                lastTvScrollAckMs = android.os.SystemClock.uptimeMillis()
+                val seq = json.optInt("seq", 0)
+                // Acks can arrive out of order; never let an older answer overwrite a newer one.
+                if (seq >= lastTvScrollAckSeq || seq == 0) {
+                    lastTvScrollAckSeq = seq
+                    lastTvScrollAckScrolled = json.optBoolean("ok", false) && json.optBoolean("scrolled", false)
+                    lastTvScrollAckMs = android.os.SystemClock.uptimeMillis()
+                }
+            }
+            "tv_hover_result" -> {
+                lastTvHover = TvHoverResult(
+                    seq = json.optInt("seq", 0),
+                    over = json.optBoolean("over", false),
+                    found = json.optBoolean("found", false),
+                    cx = json.optDouble("cx", 0.0).toFloat(),
+                    cy = json.optDouble("cy", 0.0).toFloat(),
+                    atMs = android.os.SystemClock.uptimeMillis()
+                )
             }
             "dom_video_result" -> {
                 val requestId = json.optString("requestId")

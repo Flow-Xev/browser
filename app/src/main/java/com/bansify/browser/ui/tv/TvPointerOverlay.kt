@@ -30,6 +30,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,6 +38,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -138,7 +140,7 @@ internal fun TvRemoteAndPointerHost(
         }
 
         // Virtual Pointer Canvas Overlay — strictly non-clickable so all injected touches hit UI below!
-        if (settings.tvPointerEnabled && !controller.isImePaused) {
+        if (settings.tvPointerEnabled && !controller.isImePaused && !TvChrome.toolbarFocusMode) {
             TvVirtualPointerCanvas(
                 controller = controller,
                 style = settings.tvPointerStyle,
@@ -163,6 +165,12 @@ private fun TvVirtualPointerCanvas(
             rippleProgress.animateTo(1f, animationSpec = tween(260))
         }
     }
+
+    val hoverProgress by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = if (controller.isHoveringClickable && controller.edgeScrollDir == TvEdgeScrollDirection.NONE) 1f else 0f,
+        animationSpec = tween(140),
+        label = "tvPointerHover"
+    )
 
     AnimatedVisibility(
         visible = controller.isCursorVisible,
@@ -200,9 +208,25 @@ private fun TvVirtualPointerCanvas(
                 )
             }
 
+            // Hover ring: grows softly around the tip over links / buttons.
+            if (hoverProgress > 0.01f) {
+                val ringR = pointerPx * (0.30f + 0.26f * hoverProgress)
+                drawCircle(
+                    color = color.fillColor.copy(alpha = 0.16f * hoverProgress),
+                    radius = ringR,
+                    center = Offset(x, y)
+                )
+                drawCircle(
+                    color = Color.White.copy(alpha = 0.85f * hoverProgress),
+                    radius = ringR,
+                    center = Offset(x, y),
+                    style = Stroke(width = 1.6.dp.toPx())
+                )
+            }
+
             drawTvPointerGraphic(
                 origin = Offset(x, y),
-                pointerPx = pointerPx * pressScale,
+                pointerPx = pointerPx * pressScale * (1f + 0.06f * hoverProgress),
                 style = style,
                 fillColor = color.fillColor,
                 strokeColor = color.strokeColor
@@ -223,24 +247,41 @@ internal fun DrawScope.drawTvPointerGraphic(
 
     when (style) {
         TvPointerStyle.ARROW -> {
+            // Modern rounded arrow: soft layered shadow, crisp white outline, gently shaded fill.
             fun arrowPath(base: Offset): Path = Path().apply {
+                val p = pointerPx
                 moveTo(base.x, base.y)
-                lineTo(base.x, base.y + pointerPx * 0.94f)
-                lineTo(base.x + pointerPx * 0.27f, base.y + pointerPx * 0.70f)
-                lineTo(base.x + pointerPx * 0.45f, base.y + pointerPx * 1.05f)
-                lineTo(base.x + pointerPx * 0.59f, base.y + pointerPx * 0.98f)
-                lineTo(base.x + pointerPx * 0.42f, base.y + pointerPx * 0.64f)
-                lineTo(base.x + pointerPx * 0.74f, base.y + pointerPx * 0.63f)
+                lineTo(base.x, base.y + p * 0.86f)
+                lineTo(base.x + p * 0.235f, base.y + p * 0.655f)
+                lineTo(base.x + p * 0.385f, base.y + p * 0.985f)
+                lineTo(base.x + p * 0.535f, base.y + p * 0.92f)
+                lineTo(base.x + p * 0.39f, base.y + p * 0.60f)
+                lineTo(base.x + p * 0.665f, base.y + p * 0.595f)
                 close()
             }
-            drawPath(arrowPath(origin + shadowOffset), color = Color.Black.copy(alpha = 0.34f))
+            val outlineW = (pointerPx * 0.11f).coerceIn(2.2.dp.toPx(), 4.dp.toPx())
+            val outlineColor = if (fillColor.luminance() > 0.8f) strokeColor else Color.White
+            // Soft shadow: three widening translucent layers (cheap, no blur filter needed).
+            val s1 = Offset(1.dp.toPx(), 1.6.dp.toPx())
+            drawPath(arrowPath(origin + s1 * 2.2f), Color.Black.copy(alpha = 0.10f), style = Stroke(width = outlineW * 2.6f, join = StrokeJoin.Round))
+            drawPath(arrowPath(origin + s1 * 1.6f), Color.Black.copy(alpha = 0.16f), style = Stroke(width = outlineW * 1.8f, join = StrokeJoin.Round))
+            drawPath(arrowPath(origin + s1), Color.Black.copy(alpha = 0.22f))
             val main = arrowPath(origin)
-            drawPath(main, color = fillColor)
+            // White outline first (outer half shows), rounded joins soften every corner.
+            drawPath(main, color = outlineColor, style = Stroke(width = outlineW * 2f, join = StrokeJoin.Round, cap = StrokeCap.Round))
             drawPath(
-                path = main,
-                color = strokeColor,
-                style = Stroke(width = strokeW, join = StrokeJoin.Round, cap = StrokeCap.Round)
+                main,
+                brush = androidx.compose.ui.graphics.Brush.verticalGradient(
+                    colors = listOf(
+                        androidx.compose.ui.graphics.lerp(fillColor, Color.White, 0.18f),
+                        fillColor,
+                        androidx.compose.ui.graphics.lerp(fillColor, Color.Black, 0.22f)
+                    ),
+                    startY = origin.y,
+                    endY = origin.y + pointerPx
+                )
             )
+            drawPath(main, color = fillColor, style = Stroke(width = outlineW * 0.35f, join = StrokeJoin.Round))
         }
 
         TvPointerStyle.RING -> {

@@ -229,6 +229,52 @@
     }
   }
 
+  async function handleTvHover(msg) {
+    const reply = (res) => {
+      try {
+        if (port) {
+          port.postMessage({
+            type: "tv_hover_result",
+            seq: msg.seq || 0,
+            over: Boolean(res && res.over),
+            found: Boolean(res && res.found),
+            cx: Number((res && res.cx) || 0),
+            cy: Number((res && res.cy) || 0)
+          });
+        }
+      } catch (_) {}
+    };
+    try {
+      const geckoTabId = typeof msg.geckoTabId === "number" ? msg.geckoTabId : -1;
+      const targetUrl = String(msg.targetUrl || "");
+      const incognito = typeof msg.incognito === "boolean" ? msg.incognito : null;
+      const key = geckoTabId + "|" + targetUrl + "|" + incognito;
+      const now = Date.now();
+      let tabId = -1;
+      if (tvScrollTabCache.key === key && now - tvScrollTabCache.at < 3000) {
+        tabId = tvScrollTabCache.tabId;
+      } else {
+        const tab = await findSingleTargetTab(geckoTabId, targetUrl, "", incognito);
+        if (tab && typeof tab.id === "number") tabId = tab.id;
+        tvScrollTabCache = { key: key, tabId: tabId, at: now };
+      }
+      if (tabId < 0) {
+        reply(null);
+        return;
+      }
+      const res = await browser.tabs.sendMessage(tabId, {
+        type: "tv_hover",
+        fx: Number(msg.fx),
+        fy: Number(msg.fy),
+        snap: Boolean(msg.snap),
+        radiusFrac: Number(msg.radiusFrac || 0.03)
+      });
+      reply(res);
+    } catch (_) {
+      reply(null);
+    }
+  }
+
   async function broadcastPageZoom(percent) {
     const numeric = Number(percent);
     pageZoomPercent = Number.isFinite(numeric)
@@ -286,6 +332,8 @@
           handleInspectWebManifestRequest(msg);
         } else if (msg.type === "tv_scroll") {
           handleTvScroll(msg);
+        } else if (msg.type === "tv_hover") {
+          handleTvHover(msg);
         } else if (msg.type === "dom_video_query" || msg.type === "dom_video_command") {
           handleDomVideoRequest(msg);
         }
