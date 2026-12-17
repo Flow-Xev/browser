@@ -179,6 +179,7 @@ internal object TvWebScroller {
     /** First tv_scroll sequence number of the current edge hold (acks before it are stale). */
     private var holdFirstSeq = Int.MAX_VALUE
     private var holdStartedAtMs = 0L
+    private var streamView: WeakReference<GeckoView>? = null
 
     /** True when the page script recently confirmed that the current hold really scrolls. */
     fun jsScrollConfirmedRecently(): Boolean {
@@ -212,6 +213,7 @@ internal object TvWebScroller {
         holdStartMs: Long
     ) {
         val now = SystemClock.uptimeMillis()
+        streamView = WeakReference(view)
         val managed = managedFor(view)
         val width = view.width.coerceAtLeast(1).toFloat()
         val height = view.height.coerceAtLeast(1).toFloat()
@@ -267,7 +269,7 @@ internal object TvWebScroller {
         jsStreamActive = false
         lastJsVx = 0f
         lastJsVy = 0f
-        val target = view ?: return
+        val target = view ?: streamView?.get() ?: return
         val managed = managedFor(target) ?: return
         EngineCookieSyncBridge.tvScroll(
             tabId = managed.tabId,

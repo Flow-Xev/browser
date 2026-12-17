@@ -5,10 +5,12 @@ import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.ViewConfiguration
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -41,6 +43,10 @@ import kotlinx.coroutines.launch
 object TvRemoteInputDispatcher {
     @Volatile
     var activeHandler: ((KeyEvent) -> Boolean)? = null
+
+    /** Stops every held-key motion/scroll (window focus loss, pause). */
+    @Volatile
+    var cancelHolds: (() -> Unit)? = null
 }
 
 enum class TvEdgeScrollDirection {
@@ -93,8 +99,36 @@ class TvPointerController(
     /** True while the pointer hovers something clickable (drives the hover ring). */
     var isHoveringClickable by mutableStateOf(false)
 
-    /** Uptime of the last D-pad direction key event (watchdog for lost ACTION_UPs). */
+    /** Uptime of the last D-pad direction key event (dead-man for lost ACTION_UPs). */
     internal var lastDirKeyMs = 0L
+    /** Whether the current hold already produced key repeats (tightens the dead-man). */
+    internal var holdRepeatSeen = false
+
+    // ---- D-pad mode (pointer off) hold-to-scroll on web pages ----
+    /** -1 = scrolling up, 1 = down, 0 = idle. */
+    internal var holdScrollDir = 0
+    internal var holdScrollStartMs = 0L
+    internal var holdScrollWeb: java.lang.ref.WeakReference<org.mozilla.geckoview.GeckoView>? = null
+    internal var holdScrollMoved = false
+    internal var lastUpHoldEndedMs = 0L
+    internal var lastUpHoldMoved = true
+
+    /** Dead-man limit: before the first key repeat allow the system repeat delay, then ~200ms. */
+    internal fun deadManExpired(now: Long): Boolean {
+        val limit = if (holdRepeatSeen) 200L else (ViewConfiguration.getKeyRepeatTimeout().toLong() + 150L)
+        return now - lastDirKeyMs > limit
+    }
+
+    fun stopHoldScroll() {
+        if (holdScrollDir == 0) return
+        if (holdScrollDir < 0) {
+            lastUpHoldEndedMs = SystemClock.uptimeMillis()
+            lastUpHoldMoved = holdScrollMoved
+        }
+        holdScrollDir = 0
+        holdRepeatSeen = false
+        TvWebScroller.stopEdgeScroll(holdScrollWeb?.get())
+    }
 
     fun updateViewport(width: Float, height: Float, offsetX: Float, offsetY: Float) {
         if (width <= 0f || height <= 0f) return
@@ -143,7 +177,9 @@ class TvPointerController(
         }
         pendingGesture = null
         edgeHoldStartMs = 0L
+        holdRepeatSeen = false
         nativeScroller.stop()
+        stopHoldScroll()
     }
 
     fun wakeCursor() {
@@ -421,11 +457,9 @@ internal fun rememberTvPointerController(
 
         try {
             while (isActive) {
-                // Watchdog: a direction whose key-up got lost (focus change, IME) must not keep
-                // the pointer flying. Held keys auto-repeat every ~50ms, so 1s of silence = released.
-                if (controller.hasActiveDirection() &&
-                    SystemClock.uptimeMillis() - controller.lastDirKeyMs > 1000L
-                ) {
+                // Dead-man: a direction whose key-up got lost (focus change, IME) must not keep
+                // the pointer flying or the page scrolling. Held keys auto-repeat every ~50ms.
+                if (controller.hasActiveDirection() && controller.deadManExpired(SystemClock.uptimeMillis())) {
                     controller.clearHeldDirections()
                 }
                 if (!controller.hasActiveDirection()) {
@@ -584,6 +618,61 @@ internal fun rememberTvPointerController(
         }
     }
 
+    // D-pad mode (pointer off): continuous hold-to-scroll on web pages. Scrolls only while the
+    // key is held, ramps up gently, stops on ACTION_UP or when the dead-man expires.
+    LaunchedEffect(isTvMode, settings.tvPointerEnabled, settings.tvEdgeScrollSpeed, settings.tvPointerAcceleration) {
+        if (!isTvMode || settings.tvPointerEnabled) {
+            controller.stopHoldScroll()
+            return@LaunchedEffect
+        }
+        val baseV = with(density) { 620.dp.toPx() } * settings.tvEdgeScrollSpeed
+        var lastNs = 0L
+        try {
+            while (isActive) {
+                if (controller.holdScrollDir == 0) {
+                    lastNs = 0L
+                    delay(16L)
+                    continue
+                }
+                withFrameNanos { ns ->
+                    val dt = if (lastNs == 0L) 0.016f else ((ns - lastNs) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+                    lastNs = ns
+                    val now = SystemClock.uptimeMillis()
+                    if (controller.deadManExpired(now)) {
+                        controller.stopHoldScroll()
+                        return@withFrameNanos
+                    }
+                    val web = controller.holdScrollWeb?.get()
+                    if (web == null || !web.isAttachedToWindow) {
+                        controller.stopHoldScroll()
+                        return@withFrameNanos
+                    }
+                    val held = ((now - controller.holdScrollStartMs) / 2000f).coerceIn(0f, 1f)
+                    val accel = if (settings.tvPointerAcceleration) 1f + held * held * 1.4f else 1f
+                    val vy = controller.holdScrollDir * baseV * accel
+                    val b = TvWebScroller.boundsInWindow(web)
+                    val beforeY = TvWebScroller.rootScrollY(web)
+                    TvChrome.onScrollIntent(vy, continuous = true)
+                    TvWebScroller.edgeScrollFrame(web, b.centerX(), b.centerY(), 0f, vy, dt, controller.holdScrollStartMs)
+                    if (TvWebScroller.jsScrollConfirmedRecently() || TvWebScroller.rootScrollY(web) != beforeY) {
+                        controller.holdScrollMoved = true
+                    }
+                }
+            }
+        } finally {
+            controller.stopHoldScroll()
+        }
+    }
+
+    // Window focus loss / pause / tab switch: never keep moving or scrolling.
+    SideEffect {
+        TvRemoteInputDispatcher.cancelHolds = { controller.clearHeldDirections() }
+    }
+    val activeTabIdForHolds = viewModel.activeTab.collectAsState().value.id
+    LaunchedEffect(activeTabIdForHolds) {
+        controller.clearHeldDirections()
+    }
+
     SideEffect {
         val menuOpen = overflowMenuExpanded
         controller.webTargetAllowed = {
@@ -728,8 +817,7 @@ private fun handleTvRemoteKeyEvent(
     }
 
     if (!settings.tvPointerEnabled) {
-        if (TvChrome.toolbarFocusMode) TvChrome.exitToolbarFocus()
-        return false
+        return handleDpadModeKey(event, controller, activity, holdTapStepPx = channelScrollPx * 0.42f)
     }
 
     // D-pad focus is inside the top bar: LEFT/RIGHT/OK/UP navigate the bar (Compose focus),
@@ -811,7 +899,11 @@ private inline fun TvPointerController.handleDirectionKey(
 ) {
     lastDirKeyMs = SystemClock.uptimeMillis()
     if (isDown) {
-        if (!hasActiveDirection()) holdStartMs = SystemClock.uptimeMillis()
+        if (repeatCount > 0) holdRepeatSeen = true
+        if (!hasActiveDirection()) {
+            holdStartMs = SystemClock.uptimeMillis()
+            if (repeatCount == 0) holdRepeatSeen = false
+        }
         setHeld(true)
         wakeCursor()
         // Only the first press nudges; key repeats are covered by the smooth per-frame motion
@@ -821,9 +913,99 @@ private inline fun TvPointerController.handleDirectionKey(
         setHeld(false)
         if (!hasActiveDirection()) {
             holdStartMs = 0L
+            holdRepeatSeen = false
             // Stop edge scrolling the instant the key is released (no coasting).
             nativeScroller.end()
+            TvWebScroller.stopEdgeScroll(null)
+            edgeHoldStartMs = 0L
+            edgeScrollDir = TvEdgeScrollDirection.NONE
         }
     }
 }
 
+
+
+/**
+ * D-pad focus mode (pointer off). On a focused web page, UP/DOWN scroll continuously while held
+ * (our own stream instead of Gecko's key scrolling, which queues key repeats on weak boxes and
+ * keeps scrolling long after release) and stop the instant the key is released. A fresh UP at
+ * the top of a page that cannot scroll further moves focus into the top bar; DOWN returns.
+ */
+private fun handleDpadModeKey(
+    event: KeyEvent,
+    controller: TvPointerController,
+    activity: Activity?,
+    holdTapStepPx: Float
+): Boolean {
+    val keyCode = event.keyCode
+    val isDown = event.action == KeyEvent.ACTION_DOWN
+    val isUp = event.action == KeyEvent.ACTION_UP
+
+    if (TvChrome.toolbarFocusMode) {
+        when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE -> {
+                val trigger = if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) isDown && event.repeatCount == 0 else isUp
+                if (trigger) {
+                    TvChrome.exitToolbarFocus()
+                    runCatching { controller.webTarget(activity)?.requestFocus() }
+                }
+                return true
+            }
+        }
+        return false
+    }
+
+    if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+        val sign = if (keyCode == KeyEvent.KEYCODE_DPAD_UP) -1 else 1
+        if (isUp) {
+            if (controller.holdScrollDir == 0) return false
+            val web = controller.holdScrollWeb?.get()
+            val quickTap = SystemClock.uptimeMillis() - controller.holdScrollStartMs < 180L
+            controller.stopHoldScroll()
+            // A short tap still moves the page by a comfortable step.
+            if (quickTap && web != null) {
+                val b = TvWebScroller.boundsInWindow(web)
+                TvChrome.onScrollIntent(sign * holdTapStepPx)
+                TvWebScroller.stepScroll(web, b.centerX(), b.centerY(), 0f, sign * holdTapStepPx)
+            }
+            return true
+        }
+        if (!isDown) return false
+        val decor = activity?.window?.decorView
+        val imeOpen = decor != null &&
+            ViewCompat.getRootWindowInsets(decor)?.isVisible(WindowInsetsCompat.Type.ime()) == true
+        val focused = activity?.currentFocus
+        val web = controller.webTarget(activity)
+        if (imeOpen || web == null || focused !is org.mozilla.geckoview.GeckoView) {
+            controller.stopHoldScroll()
+            return false
+        }
+        val now = SystemClock.uptimeMillis()
+        if (event.repeatCount == 0 && sign < 0 && controller.holdScrollDir == 0 &&
+            TvChrome.autoHideAllowed && !TvChrome.toolbarHidden &&
+            TvWebScroller.rootScrollY(web) <= 0 &&
+            (!com.bansify.browser.browser.gecko.EngineCookieSyncBridge.isPortConnected ||
+                (now - controller.lastUpHoldEndedMs < 5000L && !controller.lastUpHoldMoved))
+        ) {
+            if (TvChrome.enterToolbarFocus()) {
+                BansifyFeedback.selection()
+                return true
+            }
+        }
+        controller.lastDirKeyMs = now
+        if (event.repeatCount > 0) controller.holdRepeatSeen = true
+        if (controller.holdScrollDir != sign) {
+            if (controller.holdScrollDir != 0) controller.stopHoldScroll()
+            controller.holdScrollDir = sign
+            controller.holdScrollStartMs = now
+            controller.holdScrollMoved = false
+            controller.holdRepeatSeen = event.repeatCount > 0
+            controller.holdScrollWeb = java.lang.ref.WeakReference(web)
+        }
+        return true
+    }
+
+    // Any other key ends a hold-scroll.
+    if (isDown && controller.holdScrollDir != 0) controller.stopHoldScroll()
+    return false
+}

@@ -136,7 +136,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // A held D-pad key whose ACTION_UP goes to another window must never keep scrolling.
+        if (!hasFocus) runCatching { TvRemoteInputDispatcher.cancelHolds?.invoke() }
+    }
+
     override fun onPause() {
+        runCatching { TvRemoteInputDispatcher.cancelHolds?.invoke() }
         BansifySounds.isAppInForeground = false
         val currentTab = viewModel.activeTab.value
         val currentSettings = viewModel.settings.value
