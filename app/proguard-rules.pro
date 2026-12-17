@@ -76,3 +76,10 @@
 -dontwarn org.mozilla.**
 -dontwarn org.yaml.snakeyaml.**
 -dontwarn java.beans.**
+
+# Vosk offline speech recognizer (JNA bindings are resolved by reflection).
+-keep class com.sun.jna.** { *; }
+-keep class * implements com.sun.jna.** { *; }
+-keep class org.vosk.** { *; }
+-dontwarn java.awt.**
+-dontwarn com.sun.jna.**

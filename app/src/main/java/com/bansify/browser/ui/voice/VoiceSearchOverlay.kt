@@ -117,7 +117,22 @@ fun VoiceSearchOverlay(
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(14.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Engine:", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    VoiceEngine.entries.forEach { choice ->
+                        val selected = controller.engine == choice
+                        if (selected) {
+                            Button(onClick = { controller.selectEngine(choice) }) { Text(choice.label, fontSize = 12.sp) }
+                        } else {
+                            OutlinedButton(onClick = { controller.selectEngine(choice) }) { Text(choice.label, fontSize = 12.sp) }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = { controller.retry() }) { Text("Retry") }
                     OutlinedButton(onClick = { controller.startMicTest() }) { Text("Test mic") }

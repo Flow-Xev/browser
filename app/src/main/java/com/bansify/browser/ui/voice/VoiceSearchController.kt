@@ -73,7 +73,29 @@ class VoiceSearchController(
     var isMicTest by mutableStateOf(false)
         private set
 
+    private val prefs = context.getSharedPreferences("bansify_voice", Context.MODE_PRIVATE)
+
+    /** Engine choice: AUTO (system Google engine if present, else built-in), BUILTIN, SYSTEM. */
+    var engine by mutableStateOf(
+        runCatching { VoiceEngine.valueOf(prefs.getString("engine", null) ?: "AUTO") }.getOrDefault(VoiceEngine.AUTO)
+    )
+        private set
+
+    fun selectEngine(choice: VoiceEngine) {
+        engine = choice
+        prefs.edit().putString("engine", choice.name).apply()
+        if (choice == VoiceEngine.SYSTEM) {
+            // Give system engines a fresh chance when the user explicitly picks them.
+            prefs.edit().remove("failed_services").apply()
+        }
+        start()
+    }
+
     private var recognizer: SpeechRecognizer? = null
+    private var watchdogJob: Job? = null
+    private var builtInJob: Job? = null
+    private var builtInTried = false
+    private var lastProgressMs = 0L
     private var services: List<ComponentName> = emptyList()
     private var serviceIndex = 0
     private var micTestJob: Job? = null
@@ -91,18 +113,104 @@ class VoiceSearchController(
         partialText = ""
         peakLevel = 0f
         level = 0f
-        services = findRecognitionServices(context)
+        builtInTried = false
+        val all = findRecognitionServices(context)
+        val google = all.filter { it.packageName in GOOGLE_PACKAGES }
+        val failed = prefs.getStringSet("failed_services", emptySet()).orEmpty()
         serviceIndex = 0
-        if (services.isEmpty() && !SpeechRecognizer.isRecognitionAvailable(context)) {
-            errorLog += "No RecognitionService installed"
-            fallbackToIntents()
-            return
+        when (engine) {
+            VoiceEngine.BUILTIN -> {
+                services = emptyList()
+                startBuiltIn()
+            }
+            VoiceEngine.SYSTEM -> {
+                services = all
+                if (all.isEmpty()) {
+                    errorLog += "No RecognitionService installed"
+                    if (SpeechRecognizer.isRecognitionAvailable(context)) startRecognizer(null) else startBuiltIn()
+                } else {
+                    startRecognizer(all[0])
+                }
+            }
+            VoiceEngine.AUTO -> {
+                services = if (google.isNotEmpty()) {
+                    all
+                } else {
+                    // Non-Google engines (e.g. Jio's voice assistant) often open the mic but never
+                    // return text: try one of them once (short timeout), then use the built-in one.
+                    all.filter { it.flattenToShortString() !in failed }.take(1)
+                }
+                if (services.isEmpty()) startBuiltIn() else startRecognizer(services[0])
+            }
         }
-        if (services.isEmpty()) {
-            // isRecognitionAvailable() is true but the service is hidden from us: use default.
-            startRecognizer(null)
-        } else {
-            startRecognizer(services[0])
+    }
+
+    private fun markServiceFailed(component: ComponentName?) {
+        component ?: return
+        if (component.packageName in GOOGLE_PACKAGES) return
+        val set = prefs.getStringSet("failed_services", emptySet()).orEmpty().toMutableSet()
+        set += component.flattenToShortString()
+        prefs.edit().putStringSet("failed_services", set).apply()
+    }
+
+    private fun startBuiltIn() {
+        stopEverything()
+        builtInTried = true
+        visible = true
+        isMicTest = false
+        partialText = ""
+        builtInJob = scope.launch {
+            try {
+                if (!VoskEngine.isModelReady(context)) {
+                    title = "Downloading speech model"
+                    status = "One-time download of the offline English model (~40 MB)…"
+                    VoskEngine.ensureModel(context) { done, total ->
+                        withContext(Dispatchers.Main) {
+                            val mb = done / (1024f * 1024f)
+                            if (total > 0) {
+                                level = (done.toFloat() / total).coerceIn(0f, 1f)
+                                status = "Downloading offline speech model: %.1f / %.1f MB".format(mb, total / (1024f * 1024f))
+                            } else {
+                                status = "Downloading offline speech model: %.1f MB".format(mb)
+                            }
+                        }
+                    }
+                    level = 0f
+                }
+                title = "Loading speech engine…"
+                status = "Built-in offline recognizer"
+                VoskEngine.loadModel(context)
+                title = "Listening…"
+                status = "Speak now (built-in offline engine)"
+                isListening = true
+                val text = VoskEngine.listenOnce(context) { ev ->
+                    withContext(Dispatchers.Main) {
+                        when (ev) {
+                            is VoskEngine.Event.Level -> {
+                                level = ev.level
+                                if (ev.level > peakLevel) peakLevel = ev.level
+                            }
+                            is VoskEngine.Event.Partial -> partialText = ev.text
+                            is VoskEngine.Event.Source -> status = "Speak now (built-in engine, mic: ${ev.name})"
+                        }
+                    }
+                }
+                isListening = false
+                if (text.isNotBlank()) {
+                    visible = false
+                    onResult(text)
+                } else {
+                    title = "Didn't catch that"
+                    status = (if (peakLevel < 0.08f) "No sound reached the app from the remote mic. " else "") +
+                        "Press Retry and speak after \"Speak now\", or use Test mic."
+                }
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                isListening = false
+                errorLog += "Built-in engine: ${t.message ?: t.javaClass.simpleName}"
+                fallbackToIntents()
+            }
         }
     }
 
@@ -142,6 +250,10 @@ class VoiceSearchController(
         isListening = false
         micTestJob?.cancel()
         micTestJob = null
+        watchdogJob?.cancel()
+        watchdogJob = null
+        builtInJob?.cancel()
+        builtInJob = null
         recognizer?.let { r ->
             runCatching { r.cancel() }
             runCatching { r.destroy() }
@@ -177,6 +289,7 @@ class VoiceSearchController(
             else SpeechRecognizer.createSpeechRecognizer(context)
         }.getOrElse { t ->
             errorLog += "$label: ${t.javaClass.simpleName}"
+            markServiceFailed(component)
             nextService()
             return
         }
@@ -188,6 +301,7 @@ class VoiceSearchController(
             }
 
             override fun onBeginningOfSpeech() {
+                lastProgressMs = android.os.SystemClock.uptimeMillis() + 4_000L
                 status = "Hearing you… ($label)"
             }
 
@@ -206,11 +320,14 @@ class VoiceSearchController(
             }
 
             override fun onError(error: Int) {
+                if (recognizer !== rec) return
                 isListening = false
                 val name = speechErrorName(error)
                 errorLog += "$label: $name"
-                when (error) {
-                    SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                val isGoogleEngine = component != null && component.packageName in GOOGLE_PACKAGES
+                val noSpeech = error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                when {
+                    noSpeech && isGoogleEngine -> {
                         // The engine works but heard nothing usable.
                         title = "Didn't catch that"
                         status = "$name from $label. " +
@@ -218,11 +335,15 @@ class VoiceSearchController(
                             "Press Retry and speak right after the prompt, or use Test mic."
                         stopEverything()
                     }
-                    else -> nextService()
+                    else -> {
+                        markServiceFailed(component)
+                        nextService()
+                    }
                 }
             }
 
             override fun onResults(results: Bundle?) {
+                if (recognizer !== rec) return
                 isListening = false
                 val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
                 if (!text.isNullOrBlank()) {
@@ -231,6 +352,7 @@ class VoiceSearchController(
                     onResult(text)
                 } else {
                     errorLog += "$label: empty result"
+                    markServiceFailed(component)
                     nextService()
                 }
             }
@@ -239,14 +361,35 @@ class VoiceSearchController(
                 partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
                     ?.takeIf { it.isNotBlank() }
-                    ?.let { partialText = it }
+                    ?.let {
+                        partialText = it
+                        lastProgressMs = android.os.SystemClock.uptimeMillis()
+                    }
             }
 
             override fun onEvent(eventType: Int, params: Bundle?) {}
         })
-        runCatching { rec.startListening(recognizerIntent()) }.onFailure { t ->
-            errorLog += "$label: ${t.javaClass.simpleName}"
+        lastProgressMs = android.os.SystemClock.uptimeMillis()
+        val started = runCatching { rec.startListening(recognizerIntent()) }
+        if (started.isFailure) {
+            errorLog += "$label: ${started.exceptionOrNull()?.javaClass?.simpleName}"
+            markServiceFailed(component)
             nextService()
+            return
+        }
+        // Some engines (Jio's voice assistant) switch the mic on but never call back.
+        val timeoutMs = if (component != null && component.packageName in GOOGLE_PACKAGES) 15_000L else 8_000L
+        watchdogJob = scope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(500L)
+                if (recognizer !== rec) return@launch
+                if (android.os.SystemClock.uptimeMillis() - lastProgressMs > timeoutMs) {
+                    errorLog += "$label: no result after ${timeoutMs / 1000}s"
+                    markServiceFailed(component)
+                    nextService()
+                    return@launch
+                }
+            }
         }
     }
 
@@ -255,6 +398,8 @@ class VoiceSearchController(
         serviceIndex++
         if (serviceIndex < services.size) {
             startRecognizer(services[serviceIndex])
+        } else if (!builtInTried) {
+            startBuiltIn()
         } else {
             fallbackToIntents()
         }
@@ -383,6 +528,15 @@ class VoiceSearchController(
     }
 
     companion object {
+        val GOOGLE_PACKAGES = setOf(
+            "com.google.android.katniss",
+            "com.google.android.tvrecommendations",
+            "com.google.android.googlequicksearchbox",
+            "com.google.android.tts",
+            "com.google.android.as",
+            "com.google.android.apps.speechservices"
+        )
+
         private val PREFERRED_PACKAGES = listOf(
             "com.google.android.katniss",
             "com.google.android.tvrecommendations",
@@ -429,4 +583,10 @@ class VoiceSearchController(
             else -> "ERROR_$error"
         }
     }
+}
+
+enum class VoiceEngine(val label: String) {
+    AUTO("Auto"),
+    BUILTIN("Built-in"),
+    SYSTEM("System")
 }
