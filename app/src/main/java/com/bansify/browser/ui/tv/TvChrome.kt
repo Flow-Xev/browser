@@ -61,6 +61,23 @@ object TvChrome {
     /** The address pill of the TV bar: D-pad focus lands here first when entering the bar. */
     val omniboxFocusRequester = FocusRequester()
 
+    /**
+     * Called whenever bar focus mode ends, with true when focus should go back to the page.
+     * The pointer controller uses it to make the page view focusable again.
+     */
+    @Volatile
+    var onFocusModeEnded: ((returnToPage: Boolean) -> Unit)? = null
+
+    /** Called right before bar focus mode starts (takes Android view focus off the page). */
+    @Volatile
+    var onFocusModeStarting: (() -> Unit)? = null
+
+    private fun endFocusMode(returnToPage: Boolean) {
+        if (!toolbarFocusMode) return
+        toolbarFocusMode = false
+        runCatching { onFocusModeEnded?.invoke(returnToPage) }
+    }
+
     /** Clears Compose focus (set by the scaffold). */
     @Volatile
     var clearFocusHook: (() -> Unit)? = null
@@ -88,7 +105,7 @@ object TvChrome {
             accumulated = 0
             if (toolbarHidden) toolbarHidden = false
             // Something opened on top (omnibox, menu, settings): it owns focus now.
-            if (toolbarFocusMode) toolbarFocusMode = false
+            endFocusMode(returnToPage = false)
         }
     }
 
@@ -101,8 +118,8 @@ object TvChrome {
             return
         }
         if (toolbarHadFocus && toolbarFocusMode) {
-            // Focus left the bar by itself (e.g. D-pad moved out of it): back to the pointer.
-            toolbarFocusMode = false
+            // Focus left the bar by itself (e.g. D-pad moved out of it): back to the page.
+            endFocusMode(returnToPage = false)
         }
         toolbarHadFocus = false
     }
@@ -176,15 +193,20 @@ object TvChrome {
     fun enterToolbarFocus(): Boolean {
         if (!autoHideAllowed) return false
         show()
+        // Android view focus must leave the GeckoView first, otherwise the Compose view never
+        // receives the D-pad keys (they go to the focused page) even though the pill looks focused.
+        runCatching { onFocusModeStarting?.invoke() }
+        toolbarHadFocus = false
+        toolbarFocusMode = true
         val ok = runCatching { omniboxFocusRequester.requestFocus() }.isSuccess ||
             runCatching { toolbarFocusRequester.requestFocus() }.isSuccess
-        toolbarFocusMode = ok
+        if (!ok) endFocusMode(returnToPage = true)
         return ok
     }
 
     fun exitToolbarFocus() {
         if (!toolbarFocusMode) return
-        toolbarFocusMode = false
+        endFocusMode(returnToPage = true)
         runCatching { clearFocusHook?.invoke() }
     }
 }

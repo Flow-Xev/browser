@@ -295,6 +295,45 @@ class TvPointerController(
         return cursorY <= top + edgePx && cursorX in area.left..area.right
     }
 
+    private var suspendedWeb: java.lang.ref.WeakReference<android.view.View>? = null
+
+    /**
+     * Takes Android view focus off the page so the Compose bar receives D-pad keys: the page view
+     * becomes temporarily non-focusable and the Compose root view takes focus.
+     */
+    internal fun suspendWebFocus(activity: Activity?) {
+        val decor = activity?.window?.decorView ?: return
+        val focused = activity.currentFocus
+        val web: android.view.View? = (focused as? org.mozilla.geckoview.GeckoView) ?: webTarget(activity)
+        if (web != null) {
+            suspendedWeb = java.lang.ref.WeakReference(web)
+            web.isFocusable = false
+            web.isFocusableInTouchMode = false
+            web.clearFocus()
+        }
+        findComposeRoot(decor)?.let { root ->
+            root.isFocusable = true
+            root.requestFocus()
+        }
+    }
+
+    /** Undoes [suspendWebFocus]; [requestFocus] puts focus back on the page. */
+    internal fun restoreWebFocus(requestFocus: Boolean) {
+        val web = suspendedWeb?.get() ?: return
+        suspendedWeb = null
+        web.isFocusable = true
+        web.isFocusableInTouchMode = true
+        if (requestFocus) runCatching { web.requestFocus() }
+    }
+
+    private fun findComposeRoot(v: android.view.View): android.view.View? {
+        if (v is androidx.compose.ui.node.RootForTest) return v
+        if (v is android.view.ViewGroup) {
+            for (i in 0 until v.childCount) findComposeRoot(v.getChildAt(i))?.let { return it }
+        }
+        return null
+    }
+
     /** Hands D-pad focus to the top bar (pointer hidden until DOWN brings it back). */
     internal fun enterToolbarFocus(): Boolean {
         if (!TvChrome.autoHideAllowed) return false
@@ -667,6 +706,8 @@ internal fun rememberTvPointerController(
     // Window focus loss / pause / tab switch: never keep moving or scrolling.
     SideEffect {
         TvRemoteInputDispatcher.cancelHolds = { controller.clearHeldDirections() }
+        TvChrome.onFocusModeStarting = { controller.suspendWebFocus(activity) }
+        TvChrome.onFocusModeEnded = { back -> controller.restoreWebFocus(requestFocus = back) }
     }
     val activeTabIdForHolds = viewModel.activeTab.collectAsState().value.id
     LaunchedEffect(activeTabIdForHolds) {
