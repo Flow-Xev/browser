@@ -1,25 +1,25 @@
 package com.bansify.browser.ui.tv
 
 import android.os.SystemClock
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.Animatable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.composed
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.layout.layout
 
 /**
  * Android TV browsing chrome state: auto-hiding top bar and D-pad focus inside the bar.
  *
- * The bar hides while the page scrolls down and comes back on any scroll up. Hiding never
- * happens on Home, overlays (Settings...), menus, the omnibox or while the keyboard is open:
- * [autoHideAllowed] is kept up to date by the main scaffold.
+ * The bar is drawn as an OVERLAY above a fixed, full-height GeckoView: the page view is never
+ * resized or translated (resizing made the weak TV box show a black strip at the bottom until
+ * Gecko repainted). Showing/hiding only animates the bar's translationY + alpha on a graphics
+ * layer, so nothing relayouts and the page never jumps.
  *
- * Layout cost: the bar's slot height snaps once per show/hide (one page resize) while the bar
- * itself slides on a graphics layer, so the weak TV box never relayouts the page every frame.
+ * The bar hides while the page scrolls down and comes back on any scroll up, with hysteresis so
+ * small scrolls or key-repeat jitter never make it flicker. Hiding never happens on Home,
+ * overlays (Settings...), menus, the omnibox or while the keyboard is open: [autoHideAllowed]
+ * is kept up to date by the main scaffold.
  */
 object TvChrome {
     /** True while the top bar is hidden by scrolling. */
@@ -29,6 +29,23 @@ object TvChrome {
     /** True while D-pad focus is inside the top bar (pointer parked and hidden). */
     var toolbarFocusMode by mutableStateOf(false)
         private set
+
+    /** 1 = bar fully shown, 0 = fully hidden. Animated by the scaffold (~220ms). */
+    val barShown = Animatable(1f)
+
+    /** Measured height of the overlay bar in px. */
+    var toolbarHeightPx by mutableIntStateOf(0)
+
+    /**
+     * True while the bar overlays the main browsing page (TV, web page, nothing on top). The
+     * pointer then treats the bar's visible height as the top of the page.
+     */
+    @Volatile
+    var overlayInsetActive: Boolean = false
+
+    /** Visible bar height over the page right now, in px (0 when not overlaying). */
+    fun overlayInsetPx(): Float =
+        if (overlayInsetActive) toolbarHeightPx * barShown.value.coerceIn(0f, 1f) else 0f
 
     /** Whether hiding is currently allowed (TV, browsing a web page, nothing open on top). */
     @Volatile
@@ -41,14 +58,29 @@ object TvChrome {
 
     val toolbarFocusRequester = FocusRequester()
 
+    /** The address pill of the TV bar: D-pad focus lands here first when entering the bar. */
+    val omniboxFocusRequester = FocusRequester()
+
     /** Clears Compose focus (set by the scaffold). */
     @Volatile
     var clearFocusHook: (() -> Unit)? = null
 
+    // ---- Hysteresis ----
     private var accumulated = 0
     private var lastToggleMs = 0L
-    private const val THRESHOLD_PX = 40
-    private const val SETTLE_MS = 450L
+    private var intentSign = 0
+    private var intentSinceMs = 0L
+    private var lastIntentMs = 0L
+
+    /** Root-scroll distance (px) that must build up in one direction before hiding / showing. */
+    private const val HIDE_AFTER_PX = 48
+    private const val SHOW_AFTER_PX = 32
+    /** Single deltas this small (jitter, sub-pixel APZ updates) are ignored entirely. */
+    private const val JITTER_PX = 2
+    /** Minimum time between two toggles, so key-repeat can never make the bar flicker. */
+    private const val MIN_TOGGLE_GAP_MS = 320L
+    /** A held remote scroll must keep its direction this long before the bar reacts. */
+    private const val INTENT_HOLD_MS = 120L
 
     fun setAutoHideAllowed(allowed: Boolean) {
         autoHideAllowed = allowed
@@ -75,6 +107,9 @@ object TvChrome {
         toolbarHadFocus = false
     }
 
+    private fun canToggle(): Boolean = SystemClock.uptimeMillis() - lastToggleMs >= MIN_TOGGLE_GAP_MS
+
+    /** Shows the bar now (navigation, focus entry, overlays). */
     fun show() {
         accumulated = 0
         if (toolbarHidden) {
@@ -83,9 +118,18 @@ object TvChrome {
         }
     }
 
-    fun hide() {
+    private fun showFromScroll() {
+        accumulated = 0
+        if (toolbarHidden && canToggle()) {
+            toolbarHidden = false
+            lastToggleMs = SystemClock.uptimeMillis()
+        }
+    }
+
+    private fun hideFromScroll() {
+        accumulated = 0
         if (!autoHideAllowed || toolbarFocusMode) return
-        if (!toolbarHidden) {
+        if (!toolbarHidden && canToggle()) {
             toolbarHidden = true
             lastToggleMs = SystemClock.uptimeMillis()
         }
@@ -95,37 +139,45 @@ object TvChrome {
     fun onRootScroll(tabId: String, oldY: Int, newY: Int) {
         if (tabId != activeTabId) return
         if (newY <= 0) {
-            show()
-            return
-        }
-        // Ignore the scroll adjustments caused by our own resize (e.g. at the page bottom).
-        if (SystemClock.uptimeMillis() - lastToggleMs < SETTLE_MS) {
-            accumulated = 0
+            showFromScroll()
             return
         }
         val d = newY - oldY
-        if (d == 0) return
+        if (kotlin.math.abs(d) <= JITTER_PX) return
         if ((d > 0) != (accumulated > 0)) accumulated = 0
         accumulated += d
-        if (accumulated > THRESHOLD_PX) {
-            accumulated = 0
-            hide()
-        } else if (accumulated < -THRESHOLD_PX) {
-            accumulated = 0
-            show()
+        if (accumulated >= HIDE_AFTER_PX) {
+            hideFromScroll()
+        } else if (accumulated <= -SHOW_AFTER_PX) {
+            showFromScroll()
         }
     }
 
-    /** A scroll request from the TV remote (pointer edge, Channel/Page keys). */
-    fun onScrollIntent(dy: Float) {
-        if (dy < 0f) show() else if (dy > 0f) hide()
+    /**
+     * A scroll request from the TV remote. [continuous] = edge hold (called every frame; the
+     * direction has to hold for a moment), otherwise a single Channel/Page key step.
+     */
+    fun onScrollIntent(dy: Float, continuous: Boolean = false) {
+        val sign = if (dy > 0f) 1 else if (dy < 0f) -1 else 0
+        if (sign == 0) return
+        val now = SystemClock.uptimeMillis()
+        if (continuous) {
+            if (sign != intentSign || now - lastIntentMs > 220L) {
+                intentSign = sign
+                intentSinceMs = now
+            }
+            lastIntentMs = now
+            if (now - intentSinceMs < INTENT_HOLD_MS) return
+        }
+        if (sign < 0) showFromScroll() else hideFromScroll()
     }
 
     /** Moves D-pad focus into the bar. Returns true when the bar took focus. */
     fun enterToolbarFocus(): Boolean {
         if (!autoHideAllowed) return false
         show()
-        val ok = runCatching { toolbarFocusRequester.requestFocus() }.isSuccess
+        val ok = runCatching { omniboxFocusRequester.requestFocus() }.isSuccess ||
+            runCatching { toolbarFocusRequester.requestFocus() }.isSuccess
         toolbarFocusMode = ok
         return ok
     }
@@ -134,33 +186,5 @@ object TvChrome {
         if (!toolbarFocusMode) return
         toolbarFocusMode = false
         runCatching { clearFocusHook?.invoke() }
-    }
-
-    fun reset() {
-        accumulated = 0
-        toolbarHidden = false
-        if (toolbarFocusMode) exitToolbarFocus()
-    }
-}
-
-/**
- * Slot for the auto-hiding top chrome: reports zero height while hidden (one resize) and slides
- * the bar on a layer, so it overlaps the page during the animation instead of resizing it.
- */
-internal fun Modifier.tvAutoHideSlot(hidden: Boolean): Modifier = composed {
-    val progress by animateFloatAsState(
-        targetValue = if (hidden) 1f else 0f,
-        animationSpec = tween(durationMillis = 190),
-        label = "tvToolbarHide"
-    )
-    this.layout { measurable, constraints ->
-        val placeable = measurable.measure(constraints)
-        val slotHeight = if (hidden) 0 else placeable.height
-        layout(placeable.width, slotHeight) {
-            placeable.placeWithLayer(0, 0) {
-                translationY = -placeable.height * progress
-                alpha = if (progress >= 0.999f) 0f else 1f
-            }
-        }
     }
 }

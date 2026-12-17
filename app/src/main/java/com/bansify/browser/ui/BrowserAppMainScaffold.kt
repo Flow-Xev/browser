@@ -15,7 +15,8 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import com.bansify.browser.ui.tv.tvAutoHideSlot
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
@@ -265,7 +266,30 @@ internal fun BrowserAppMainScaffold(
     androidx.compose.runtime.LaunchedEffect(activeTab.id, activeTab.url) {
         com.bansify.browser.ui.tv.TvChrome.show()
     }
-    val tvToolbarHidden = isTvChrome && !activeTab.isNewTab && com.bansify.browser.ui.tv.TvChrome.toolbarHidden
+    // TV browsing: the top bar overlays a fixed, full-height page (never resizes the GeckoView).
+    val tvOverlayChrome = isTvChrome && !activeTab.isNewTab && !hideChromeForWebApp && !isBottomAddressBar
+    val tvToolbarHidden = tvOverlayChrome && com.bansify.browser.ui.tv.TvChrome.toolbarHidden
+    androidx.compose.runtime.SideEffect {
+        com.bansify.browser.ui.tv.TvChrome.overlayInsetActive = tvOverlayChrome && currentOverlay == BrowserOverlay.None
+    }
+    androidx.compose.runtime.LaunchedEffect(tvToolbarHidden, tvOverlayChrome) {
+        val bar = com.bansify.browser.ui.tv.TvChrome.barShown
+        if (!tvOverlayChrome) {
+            bar.snapTo(1f)
+        } else {
+            bar.animateTo(
+                targetValue = if (tvToolbarHidden) 0f else 1f,
+                animationSpec = androidx.compose.animation.core.tween(
+                    durationMillis = 220,
+                    easing = if (tvToolbarHidden) {
+                        androidx.compose.animation.core.FastOutSlowInEasing
+                    } else {
+                        androidx.compose.animation.core.LinearOutSlowInEasing
+                    }
+                )
+            )
+        }
+    }
 
     val topSystemBarInsetHeight = WindowInsets.statusBars
         .union(WindowInsets.displayCutout)
@@ -294,35 +318,13 @@ internal fun BrowserAppMainScaffold(
             }
         },
         topBar = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(
-                        if (isTvChrome && !activeTab.isNewTab) {
-                            Modifier.tvAutoHideSlot(tvToolbarHidden)
-                        } else {
-                            Modifier
-                        }
-                    )
-            ) {
+            // TV browsing draws its bar as an overlay inside the page box instead (see below).
+            if (!tvOverlayChrome) Column(modifier = Modifier.fillMaxWidth()) {
                 if (!hideChromeForWebApp && isTabletLayout) {
                     tabletStripComposable()
                 }
                 if (!hideChromeForWebApp && !isBottomAddressBar && !activeTab.isNewTab) {
-                    if (isTvChrome) {
-                        // D-pad focus target for "move into the top bar" (pointer mode).
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .focusRequester(com.bansify.browser.ui.tv.TvChrome.toolbarFocusRequester)
-                                .onFocusChanged { com.bansify.browser.ui.tv.TvChrome.onToolbarFocusChanged(it.hasFocus) }
-                                .focusGroup()
-                        ) {
-                            toolbarComposable(false)
-                        }
-                    } else {
-                        toolbarComposable(false)
-                    }
+                    toolbarComposable(false)
                 } else if (!isTabletLayout && (isBottomAddressBar || hideChromeForWebApp || activeTab.isNewTab)) {
                     // Dedicated status-bar + display-cutout shield so webpages and Home never bleed into phone top header
                     Box(
@@ -352,49 +354,52 @@ internal fun BrowserAppMainScaffold(
                 )
                 .imePadding()
         ) {
-            val activeOrigin = remember(activeTab.url) {
-                com.bansify.browser.data.PasswordCrypto.extractOrigin(activeTab.url)
-            }
-            val currentFillKey = activeTab.id to activeOrigin
-            if (!activeTab.isNewTab &&
-                !activeTab.isIncognito &&
-                activeTabFillableCredentials.isNotEmpty() &&
-                dismissedFillKey != currentFillKey
-            ) {
-                PasswordFillSuggestionBar(
-                    credentials = activeTabFillableCredentials,
-                    onSelectCredential = { username, plainPassword ->
-                        com.bansify.browser.browser.gecko.GeckoJsBridge.fillCredentialInTab(
-                            activeTab.id,
-                            username,
-                            plainPassword
-                        )
-                        dismissedFillKey = currentFillKey
-                    },
-                    onDismiss = {
-                        dismissedFillKey = currentFillKey
-                    }
-                )
-            }
+            val pageBanners: @Composable () -> Unit = {
+                val activeOrigin = remember(activeTab.url) {
+                    com.bansify.browser.data.PasswordCrypto.extractOrigin(activeTab.url)
+                }
+                val currentFillKey = activeTab.id to activeOrigin
+                if (!activeTab.isNewTab &&
+                    !activeTab.isIncognito &&
+                    activeTabFillableCredentials.isNotEmpty() &&
+                    dismissedFillKey != currentFillKey
+                ) {
+                    PasswordFillSuggestionBar(
+                        credentials = activeTabFillableCredentials,
+                        onSelectCredential = { username, plainPassword ->
+                            com.bansify.browser.browser.gecko.GeckoJsBridge.fillCredentialInTab(
+                                activeTab.id,
+                                username,
+                                plainPassword
+                            )
+                            dismissedFillKey = currentFillKey
+                        },
+                        onDismiss = {
+                            dismissedFillKey = currentFillKey
+                        }
+                    )
+                }
 
-            if (!activeTab.isNewTab &&
-                !isGeckoFullscreen &&
-                !activeTab.isLoading &&
-                settings.simplifiedViewEnabled &&
-                pageError == null &&
-                dismissedSimplifiedUrl != activeTab.url &&
-                com.bansify.browser.browser.gecko.GeckoPageHelper.isLikelyReadableArticleUrl(activeTab.url)
-            ) {
-                com.bansify.browser.ui.components.SimplifiedViewBanner(
-                    onOpenSimplified = {
-                        dismissedSimplifiedUrl = activeTab.url
-                        onOpenReadingMode()
-                    },
-                    onDismiss = {
-                        dismissedSimplifiedUrl = activeTab.url
-                    }
-                )
+                if (!activeTab.isNewTab &&
+                    !isGeckoFullscreen &&
+                    !activeTab.isLoading &&
+                    settings.simplifiedViewEnabled &&
+                    pageError == null &&
+                    dismissedSimplifiedUrl != activeTab.url &&
+                    com.bansify.browser.browser.gecko.GeckoPageHelper.isLikelyReadableArticleUrl(activeTab.url)
+                ) {
+                    com.bansify.browser.ui.components.SimplifiedViewBanner(
+                        onOpenSimplified = {
+                            dismissedSimplifiedUrl = activeTab.url
+                            onOpenReadingMode()
+                        },
+                        onDismiss = {
+                            dismissedSimplifiedUrl = activeTab.url
+                        }
+                    )
+                }
             }
+            if (!tvOverlayChrome) pageBanners()
 
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 if (activeTab.isNewTab) {
@@ -505,6 +510,69 @@ internal fun BrowserAppMainScaffold(
                             viewModel.closeTab(pageError.tabId)
                         }
                     )
+                }
+
+                if (tvOverlayChrome) {
+                    // Overlay top bar: slides/fades on a graphics layer only, so the page
+                    // underneath never relayouts, moves or exposes an unpainted strip.
+                    Column(
+                        modifier = Modifier
+                            .align(androidx.compose.ui.Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .onSizeChanged { com.bansify.browser.ui.tv.TvChrome.toolbarHeightPx = it.height }
+                            .graphicsLayer {
+                                val shown = com.bansify.browser.ui.tv.TvChrome.barShown.value.coerceIn(0f, 1f)
+                                translationY = -size.height * (1f - shown)
+                                alpha = shown
+                            }
+                            .background(scaffoldBg)
+                    ) {
+                        if (isTabletLayout) tabletStripComposable()
+                        // D-pad focus target for "move into the top bar" (pointer mode).
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(com.bansify.browser.ui.tv.TvChrome.toolbarFocusRequester)
+                                .onFocusChanged { com.bansify.browser.ui.tv.TvChrome.onToolbarFocusChanged(it.hasFocus) }
+                                .focusGroup()
+                        ) {
+                            if (findInPage.isActive) {
+                                toolbarComposable(false)
+                            } else {
+                                com.bansify.browser.ui.tv.TvBrowsingToolbar(
+                                    tab = activeTab,
+                                    tabCount = tabCountForCurrentMode,
+                                    onBack = {
+                                        val wentBack = com.bansify.browser.browser.gecko.GeckoSessionRegistry.goBack(activeTab.id)
+                                        if (!wentBack) {
+                                            val openerId = activeTab.openerTabId
+                                            if (openerId != null && tabs.any { it.id == openerId }) {
+                                                viewModel.closeTab(activeTab.id, allowUndo = false)
+                                            } else {
+                                                viewModel.openUrlInActiveTab(BrowserTab.NEW_TAB_URL)
+                                            }
+                                        }
+                                    },
+                                    onForward = { com.bansify.browser.browser.gecko.GeckoSessionRegistry.goForward(activeTab.id) },
+                                    onReloadOrStop = {
+                                        if (activeTab.isLoading) {
+                                            com.bansify.browser.browser.gecko.GeckoSessionRegistry.stopLoading(activeTab.id)
+                                        } else {
+                                            com.bansify.browser.browser.gecko.GeckoSessionRegistry.reload(activeTab.id)
+                                        }
+                                    },
+                                    onHome = { viewModel.navigateHome() },
+                                    onOmnibox = { viewModel.openOverlay(BrowserOverlay.Omnibox(activeTab.url)) },
+                                    onTabs = {
+                                        captureActiveTabThumbnail()
+                                        viewModel.openOverlay(BrowserOverlay.TabSwitcher(showIncognito = activeTab.isIncognito))
+                                    },
+                                    onMenu = { onOverflowMenuChange(true) }
+                                )
+                            }
+                        }
+                        pageBanners()
+                    }
                 }
             }
         }

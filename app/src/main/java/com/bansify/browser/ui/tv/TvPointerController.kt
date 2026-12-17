@@ -227,6 +227,9 @@ class TvPointerController(
     internal fun webBoundsInHost(target: android.view.View): android.graphics.RectF {
         TvWebScroller.boundsInWindow(target, tmpRect)
         tmpRect.offset(-windowOffsetX, -windowOffsetY)
+        // The TV top bar overlays the (fixed, full-height) page: the visible page starts below it.
+        val inset = TvChrome.overlayInsetPx()
+        if (inset > 0f) tmpRect.top = minOf(tmpRect.top + inset, tmpRect.bottom - 1f)
         return tmpRect
     }
 
@@ -557,7 +560,7 @@ internal fun rememberTvPointerController(
                         else -> TvEdgeScrollDirection.NONE
                     }
                     if (web != null) {
-                        TvChrome.onScrollIntent(vy)
+                        TvChrome.onScrollIntent(vy, continuous = true)
                         // Scroll at the pointer, clamped into the page.
                         val winX = controller.windowOffsetX + cx.coerceIn(left + 4f, (right - 4f).coerceAtLeast(left + 4f))
                         val winY = controller.windowOffsetY + cy.coerceIn(top + 4f, (bottom - 4f).coerceAtLeast(top + 4f))
@@ -707,7 +710,18 @@ private fun handleTvRemoteKeyEvent(
                 return true
             }
             KeyEvent.KEYCODE_PROG_YELLOW -> {
-                viewModel.openOverlay(BrowserOverlay.Settings(SettingsSubScreen.TV_SETTINGS))
+                // Yellow = jump straight to the address bar (pre-filled with the current URL,
+                // all text selected, keyboard up). Leave it alone while a text field / IME has it.
+                val decor = activity?.window?.decorView
+                val imeOpen = decor != null &&
+                    ViewCompat.getRootWindowInsets(decor)?.isVisible(WindowInsetsCompat.Type.ime()) == true
+                if (imeOpen || viewModel.overlay.value is BrowserOverlay.Omnibox) return false
+                controller.clearHeldDirections()
+                TvChrome.exitToolbarFocus()
+                TvChrome.show()
+                val tab = viewModel.activeTab.value
+                BansifyFeedback.selection()
+                viewModel.openOverlay(BrowserOverlay.Omnibox(if (tab.isNewTab) "" else tab.url))
                 return true
             }
         }

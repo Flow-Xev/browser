@@ -400,6 +400,8 @@ fun GeckoViewContainer(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
+                    // Never flash black behind a not-yet-painted page area.
+                    setBackgroundColor(if (isDark) 0xFF2A2A2E.toInt() else android.graphics.Color.WHITE)
                 }
             },
             update = { layout ->
