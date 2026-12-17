@@ -71,6 +71,7 @@ import com.bansify.browser.viewmodel.updateSettings
 @Composable
 internal fun TvRemoteAndPointerHost(
     isTvMode: Boolean,
+    onVoiceSearch: () -> Unit = {},
     settings: BrowserSettings,
     viewModel: BrowserViewModel,
     overflowMenuExpanded: Boolean,
@@ -79,6 +80,7 @@ internal fun TvRemoteAndPointerHost(
 ) {
     val controller = rememberTvPointerController(
         isTvMode = isTvMode,
+        onVoiceSearch = onVoiceSearch,
         settings = settings,
         viewModel = viewModel,
         overflowMenuExpanded = overflowMenuExpanded,

@@ -312,6 +312,62 @@ object EngineCookieSyncBridge {
         }
     }
 
+    // ---- Android TV pointer scrolling (tv_scroll.js content script) ----
+
+    @Volatile
+    var lastTvScrollAckMs: Long = 0L
+        private set
+
+    @Volatile
+    var lastTvScrollAckScrolled: Boolean = false
+        private set
+
+    @Volatile
+    private var tvScrollSeq: Int = 0
+
+    /**
+     * Streams a TV-pointer scroll request to the page in [tabId]. Continuous mode ([step] = false)
+     * keeps scrolling at ([vxFrac], [vyFrac]) viewport-fractions per second for [ttlMs]; step mode
+     * scrolls once by ([dxFrac], [dyFrac]) of the viewport. ([fx], [fy]) is the pointer position as
+     * a fraction of the page viewport. Returns false when the bridge port is not connected.
+     */
+    fun tvScroll(
+        tabId: String,
+        targetUrl: String,
+        isIncognito: Boolean,
+        fx: Float,
+        fy: Float,
+        vxFrac: Float = 0f,
+        vyFrac: Float = 0f,
+        dxFrac: Float = 0f,
+        dyFrac: Float = 0f,
+        step: Boolean = false,
+        ttlMs: Int = 350
+    ): Boolean {
+        val port = activePort ?: return false
+        val seq = ++tvScrollSeq
+        return runCatching {
+            port.postMessage(
+                JSONObject().apply {
+                    put("type", "tv_scroll")
+                    put("seq", seq)
+                    put("geckoTabId", geckoTabIdByTabId[tabId] ?: -1)
+                    put("targetUrl", targetUrl)
+                    put("incognito", isIncognito)
+                    put("fx", fx.toDouble())
+                    put("fy", fy.toDouble())
+                    put("vxFrac", vxFrac.toDouble())
+                    put("vyFrac", vyFrac.toDouble())
+                    put("dxFrac", dxFrac.toDouble())
+                    put("dyFrac", dyFrac.toDouble())
+                    put("step", step)
+                    put("ttl", ttlMs)
+                }
+            )
+            true
+        }.getOrDefault(false)
+    }
+
     private fun resolveTabIdForExtensionEvent(
         geckoTabId: Int,
         origin: String,
@@ -398,6 +454,10 @@ object EngineCookieSyncBridge {
                         )
                     )
                 }
+            }
+            "tv_scroll_ack" -> {
+                lastTvScrollAckScrolled = json.optBoolean("ok", false) && json.optBoolean("scrolled", false)
+                lastTvScrollAckMs = android.os.SystemClock.uptimeMillis()
             }
             "dom_video_result" -> {
                 val requestId = json.optString("requestId")

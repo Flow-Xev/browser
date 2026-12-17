@@ -164,32 +164,61 @@ fun BrowserApp(viewModel: BrowserViewModel) {
         viewModel.answerPendingPermission(granted, rememberDecision)
     }
 
+    val voiceScope = androidx.compose.runtime.rememberCoroutineScope()
+    var voiceControllerRef by remember { mutableStateOf<com.bansify.browser.ui.voice.VoiceSearchController?>(null) }
+
     val voiceSearchLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            val spoken = result.data
+        val spoken = if (result.resultCode == Activity.RESULT_OK) {
+            result.data
                 ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
                 ?.firstOrNull()
-            if (!spoken.isNullOrBlank()) {
-                viewModel.openUrlInActiveTab(spoken)
-            }
+        } else {
+            null
         }
+        voiceControllerRef?.onIntentResult(spoken)
+    }
+
+    val voiceController = remember(viewModel) {
+        com.bansify.browser.ui.voice.VoiceSearchController(
+            context = context.applicationContext,
+            scope = voiceScope,
+            onResult = { spoken -> viewModel.openUrlInActiveTab(spoken) },
+            launchRecognizerIntent = { intent ->
+                try {
+                    voiceSearchLauncher.launch(intent)
+                    true
+                } catch (_: ActivityNotFoundException) {
+                    false
+                } catch (_: SecurityException) {
+                    false
+                }
+            }
+        )
+    }
+    voiceControllerRef = voiceController
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) voiceController.start() else voiceController.onPermissionDenied()
+    }
+
+    DisposableEffect(voiceController) {
+        onDispose { voiceController.dismiss() }
     }
 
     fun launchVoiceSearch() {
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_WEB_SEARCH)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
-            putExtra(
-                RecognizerIntent.EXTRA_PROMPT,
-                context.getString(R.string.voice_search_prompt_fmt, settings.searchEngine.displayName)
-            )
-        }
-        try {
-            voiceSearchLauncher.launch(intent)
-        } catch (_: ActivityNotFoundException) {
-            viewModel.showSnackbar(context.getString(R.string.snackbar_voice_search_unavailable))
+        BansifyFeedback.click()
+        if (voiceController.hasMicPermission()) {
+            voiceController.start()
+        } else {
+            try {
+                micPermissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
+            } catch (_: Throwable) {
+                voiceController.onPermissionDenied()
+            }
         }
     }
 
@@ -731,8 +760,19 @@ fun BrowserApp(viewModel: BrowserViewModel) {
                 pendingHomeScreenShortcut = pendingHomeScreenShortcut
             )
 
+            com.bansify.browser.ui.voice.VoiceSearchOverlay(
+                controller = voiceController,
+                onTypeInstead = {
+                    val tab = viewModel.activeTab.value
+                    viewModel.openOverlay(BrowserOverlay.Omnibox(if (tab.isNewTab) "" else tab.url))
+                }
+            )
+
+            BackHandler(enabled = voiceController.visible) { voiceController.dismiss() }
+
             TvRemoteAndPointerHost(
                 isTvMode = isTvMode,
+                onVoiceSearch = { launchVoiceSearch() },
                 settings = settings,
                 viewModel = viewModel,
                 overflowMenuExpanded = overflowMenuExpanded,

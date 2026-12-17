@@ -263,8 +263,14 @@ fun SiteAvatar(
     val isSimple = LocalIsSimpleTheme.current
     val appContext = androidx.compose.ui.platform.LocalContext.current.applicationContext
     val cacheRevision by com.bansify.browser.browser.FaviconCache.revision.collectAsState()
-    var cachedFavicon by remember(url, favicon, cacheRevision) {
+    // Keyed only on url/favicon: a cache revision bump (any favicon anywhere finishing loading)
+    // must never reset this tile back to the monogram, which made home tiles flicker between
+    // monogram and icon (and re-measure) every time another favicon arrived or the LRU evicted.
+    var cachedFavicon by remember(url, favicon) {
         mutableStateOf(favicon ?: com.bansify.browser.browser.FaviconCache.get(url))
+    }
+    if (cachedFavicon == null && cacheRevision >= 0) {
+        com.bansify.browser.browser.FaviconCache.get(url)?.let { fresh -> cachedFavicon = fresh }
     }
     LaunchedEffect(url, favicon) {
         if (favicon != null) {

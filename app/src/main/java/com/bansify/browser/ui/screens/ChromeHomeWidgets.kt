@@ -34,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bansify.browser.R
 import com.bansify.browser.data.BookmarkEntity
+import com.bansify.browser.data.DeviceFormFactor
 import com.bansify.browser.data.SearchEngine
 import com.bansify.browser.data.ServiceId
 import com.bansify.browser.data.ShortcutEntity
@@ -60,6 +62,7 @@ import com.bansify.browser.ui.components.SiteAvatar
 import com.bansify.browser.ui.components.buildScallop12Path
 import com.bansify.browser.ui.components.buildWaveRibbonPath
 import com.bansify.browser.ui.screens.settings.BansifyTokens
+import com.bansify.browser.ui.theme.LocalDeviceFormFactor
 import com.bansify.browser.ui.theme.LocalIsDarkBrowserTheme
 import com.bansify.browser.ui.theme.LocalIsSimpleTheme
 import com.bansify.browser.ui.theme.PlusJakartaSansFontFamily
@@ -605,6 +608,10 @@ internal fun HomeShortcutsDockCard(
             }
         }
     }
+    val isTvMode = LocalDeviceFormFactor.current == DeviceFormFactor.ANDROID_TV
+    val tvRows: List<List<ShortcutEntity?>> = remember(shortcuts, columnsPerRow) {
+        (shortcuts.map<ShortcutEntity, ShortcutEntity?> { it } + listOf<ShortcutEntity?>(null)).chunked(columnsPerRow)
+    }
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { pages.size })
     LaunchedEffect(pages.size) {
         if (pagerState.currentPage >= pages.size) {
@@ -651,7 +658,33 @@ internal fun HomeShortcutsDockCard(
                 .testTag("ntp_most_visited_row"),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            if (pages.size <= 1) {
+            if (isTvMode) {
+                // Android TV: a static, fully laid-out grid. No HorizontalPager here: on TV the
+                // pager's snap/fling animation was being re-triggered by focus bring-into-view
+                // requests and injected pointer/wheel events, so the tiles kept sliding back and
+                // forth by themselves. Every row has a fixed height and every tile a stable key.
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ntp_shortcuts_tv_grid"),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    tvRows.forEachIndexed { rowIndex, rowItems ->
+                        key(rowIndex) {
+                            ShortcutSingleRowPage(
+                                pageItems = rowItems,
+                                columnsPerRow = columnsPerRow,
+                                isDark = isDark,
+                                accent = accent,
+                                labelColor = labelColor,
+                                onOpenUrl = onOpenUrl,
+                                onAddClick = onAddClick,
+                                onEditShortcut = onEditShortcut
+                            )
+                        }
+                    }
+                }
+            } else if (pages.size <= 1) {
                 val singlePage = pages.first()
                 ShortcutTwoRowPage(
                     pageItems = singlePage,
@@ -783,6 +816,7 @@ private fun ShortcutSingleRowPage(
         verticalAlignment = Alignment.CenterVertically
     ) {
         pageItems.forEach { shortcut ->
+          key(shortcut?.id ?: "add_tile") {
             if (shortcut == null) {
                 Column(
                     modifier = Modifier
@@ -844,12 +878,17 @@ private fun ShortcutSingleRowPage(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
                 ) {
-                    SiteAvatar(
-                        title = rawLabel,
-                        url = shortcut.url,
-                        accentColor = shortcut.accentColor,
-                        size = 40.dp
-                    )
+                    Box(
+                        modifier = Modifier.size(40.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        SiteAvatar(
+                            title = rawLabel,
+                            url = shortcut.url,
+                            accentColor = shortcut.accentColor,
+                            size = 40.dp
+                        )
+                    }
                     Spacer(Modifier.height(3.dp))
                     Text(
                         text = shortLabel,
@@ -863,6 +902,7 @@ private fun ShortcutSingleRowPage(
                     )
                 }
             }
+          }
         }
 
         val emptySlots = (columnsPerRow - pageItems.size).coerceAtLeast(0)

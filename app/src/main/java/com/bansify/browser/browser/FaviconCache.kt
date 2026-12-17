@@ -27,7 +27,7 @@ import kotlin.math.abs
  */
 object FaviconCache {
 
-    private val cache = object : LruCache<String, Bitmap>(128) {}
+    private val cache = object : LruCache<String, Bitmap>(256) {}
     private val inFlight = Collections.synchronizedSet(mutableSetOf<String>())
     private val failedUntilMs = ConcurrentHashMap<String, Long>()
     private val _revision = MutableStateFlow(0)

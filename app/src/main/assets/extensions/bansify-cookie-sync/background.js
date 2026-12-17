@@ -180,6 +180,55 @@
     }
   }
 
+  // Android TV virtual pointer scrolling: native streams tv_scroll messages while the pointer
+  // is held at a page edge; the tv_scroll.js content script performs the actual scrolling.
+  let tvScrollTabCache = { key: "", tabId: -1, at: 0 };
+  async function handleTvScroll(msg) {
+    try {
+      const geckoTabId = typeof msg.geckoTabId === "number" ? msg.geckoTabId : -1;
+      const targetUrl = String(msg.targetUrl || "");
+      const incognito = typeof msg.incognito === "boolean" ? msg.incognito : null;
+      const key = geckoTabId + "|" + targetUrl + "|" + incognito;
+      const now = Date.now();
+      let tabId = -1;
+      if (tvScrollTabCache.key === key && now - tvScrollTabCache.at < 3000) {
+        tabId = tvScrollTabCache.tabId;
+      } else {
+        const tab = await findSingleTargetTab(geckoTabId, targetUrl, "", incognito);
+        if (tab && typeof tab.id === "number") tabId = tab.id;
+        tvScrollTabCache = { key: key, tabId: tabId, at: now };
+      }
+      if (tabId < 0) {
+        if (port) port.postMessage({ type: "tv_scroll_ack", seq: msg.seq || 0, ok: false, scrolled: false });
+        return;
+      }
+      const res = await browser.tabs.sendMessage(tabId, {
+        type: "tv_scroll",
+        step: Boolean(msg.step),
+        fx: Number(msg.fx),
+        fy: Number(msg.fy),
+        vxFrac: Number(msg.vxFrac || 0),
+        vyFrac: Number(msg.vyFrac || 0),
+        dxFrac: Number(msg.dxFrac || 0),
+        dyFrac: Number(msg.dyFrac || 0),
+        ttl: Number(msg.ttl || 350)
+      });
+      if (port) {
+        port.postMessage({
+          type: "tv_scroll_ack",
+          seq: msg.seq || 0,
+          ok: Boolean(res && res.ok),
+          scrolled: Boolean(res && res.scrolled)
+        });
+      }
+    } catch (_) {
+      tvScrollTabCache = { key: "", tabId: -1, at: 0 };
+      try {
+        if (port) port.postMessage({ type: "tv_scroll_ack", seq: msg.seq || 0, ok: false, scrolled: false });
+      } catch (_) {}
+    }
+  }
+
   async function broadcastPageZoom(percent) {
     const numeric = Number(percent);
     pageZoomPercent = Number.isFinite(numeric)
@@ -235,6 +284,8 @@
           handleDomSnapshotRequest(msg);
         } else if (msg.type === "inspect_web_manifest") {
           handleInspectWebManifestRequest(msg);
+        } else if (msg.type === "tv_scroll") {
+          handleTvScroll(msg);
         } else if (msg.type === "dom_video_query" || msg.type === "dom_video_command") {
           handleDomVideoRequest(msg);
         }

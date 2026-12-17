@@ -1,0 +1,105 @@
+name: TV Fork Release APK
+
+# Builds the Android TV fork (pointer scrolling, home tile, voice search fixes) and publishes a
+# signed APK (armeabi-v7a for 32-bit TV boxes, plus arm64-v8a) as a GitHub Release.
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+    paths:
+      - "app/src/main/**"
+      - "app/build.gradle.kts"
+      - ".github/workflows/tv_release.yml"
+
+concurrency:
+  group: tv-release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build & publish TV APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Version
+        id: version
+        run: |
+          V_CODE=$((5000 + ${{ github.run_number }}))
+          V_NAME="1.1.0-tv1.${{ github.run_number }}"
+          echo "code=${V_CODE}" >> "$GITHUB_OUTPUT"
+          echo "name=${V_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Build per-ABI release APKs
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleRelease \
+            -PsplitAbis=true \
+            -PselfUpdateEnabled=false \
+            -PversionCode=${{ steps.version.outputs.code }} \
+            -PversionName=${{ steps.version.outputs.name }} \
+            --no-daemon --stacktrace
+
+      - name: Sign APKs
+        env:
+          TV_KEYSTORE_BASE64: ${{ secrets.TV_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.TV_KEYSTORE_PASSWORD }}
+          V_NAME: ${{ steps.version.outputs.name }}
+        run: |
+          set -e
+          mkdir -p out
+          if [ -n "$TV_KEYSTORE_BASE64" ]; then
+            echo "$TV_KEYSTORE_BASE64" | base64 --decode > tv.p12
+            ALIAS=tvkey
+          else
+            echo "::warning::TV_KEYSTORE_BASE64 missing - using a throwaway key"
+            KS_PASS=throwaway123
+            ALIAS=tvkey
+            keytool -genkeypair -keystore tv.p12 -storetype PKCS12 -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias tvkey -dname "CN=Bansify TV" -storepass "$KS_PASS" -keypass "$KS_PASS"
+          fi
+          BT=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          ls -la app/build/outputs/apk/release
+          for ABI in armeabi-v7a arm64-v8a; do
+            IN=$(find app/build/outputs/apk/release -maxdepth 2 -name "*-${ABI}-release*.apk" | head -n 1)
+            test -n "$IN"
+            "$BT/zipalign" -f -p 4 "$IN" aligned.apk
+            "$BT/apksigner" sign --ks tv.p12 --ks-type PKCS12 --ks-pass env:KS_PASS --key-pass env:KS_PASS \
+              --ks-key-alias "$ALIAS" --out "out/BansifyBrowser-TV-v${V_NAME}-${ABI}.apk" aligned.apk
+            "$BT/apksigner" verify "out/BansifyBrowser-TV-v${V_NAME}-${ABI}.apk"
+            rm -f aligned.apk
+          done
+          rm -f tv.p12 out/*.idsig
+          ls -lh out
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.name }}
+          name: Bansify TV v${{ steps.version.outputs.name }}
+          prerelease: false
+          make_latest: true
+          body: |
+            Android TV fork build.
+            - Pointer edge scrolling now scrolls the page under the pointer, including inner scroll containers (chatgpt.com etc.), with acceleration; Channel/Page keys scroll.
+            - Home shortcut tiles no longer jitter/slide on TV (static grid, stable keys, no favicon flicker).
+            - Voice search: runtime mic permission, explicit speech-service selection, visible errors, fallbacks and a mic level test.
+            Install **BansifyBrowser-TV-...-armeabi-v7a.apk** on 32-bit TV boxes.
+          files: out/*.apk
